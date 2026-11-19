@@ -1842,6 +1842,7 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
 
     // vertex shader
     DrawShaders sh = ClassifyShaders(s, a, count);
+    sh.lights = sh.prog ? adjust.LightsKey() : 0;
     if (sh.prog) EnsureProgramHash(s);
     sh.vkey = VertexKey(s, a, sh);
     EnsureVertexShader(s, a, sh);

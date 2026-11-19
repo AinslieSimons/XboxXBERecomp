@@ -858,7 +858,7 @@ bool OrthoConstants(const std::array<std::array<float, 4>, 192>& c, int k) {
            near(w[2], 0) && near(w[3], 1);
 }
 
-std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, uint64_t decode) {
+std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, uint64_t decode, uint32_t lights) {
     std::string s = Common();
     s += kVsHelpers;
     s += VsInputs(regs, decode);
@@ -901,6 +901,23 @@ std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, 
     if (app::kGame.squeeze_screen_programs && (ScreenProgram(prog) || MatrixProgram(prog) >= 0))
         s += "    if ((hud.x < 0 || (oPos.x > 1.5 && oPos.x < hud.y * 2 - 1.5)) && (hud.z == 0 || oPos.w <= 4))\n"
              "        oPos.x = hud.y + (oPos.x - hud.y) * abs(hud.x);\n";
+    // DrawAdjust::lights: point and spot lights from constants, in the space of an input place and normal
+    if (const uint32_t n = lights & 15; n) {
+        const uint32_t reg = lights >> 8 & 0xFF, place = lights >> 16 & 15, normal = lights >> 20 & 15;
+        s += F("    {\n        float3 lp = i.v%u.xyz, ln = normalize(i.v%u.xyz + float3(0, 0, 1e-9));\n        float3 la = float3(0, 0, 0);\n",
+               place, normal);
+        for (uint32_t k = 0; k < n; k++) {
+            const uint32_t b = reg + 4 * k;
+            s += F("        {\n            float3 d = c[%u].xyz - lp;\n            float dist = length(d);\n"
+                   "            float3 l = d / max(dist, 1e-4);\n"
+                   "            float att = saturate((c[%u].w - dist) / max(c[%u].w, 1e-4));\n"
+                   "            float3 way = c[%u].xyz;\n"
+                   "            if (dot(way, way) > 0) att *= saturate((dot(-l, normalize(way)) - c[%u].y) / max(c[%u].x - c[%u].y, 1e-4));\n"
+                   "            la += c[%u].rgb * (att * max(dot(ln, l), 0));\n        }\n",
+                   b, b, b + 1, b + 2, b + 3, b + 3, b + 3, b + 1);
+        }
+        s += "        oD0.xyz += la;\n    }\n";
+    }
     s += kVsEpilogue;
     return s;
 }

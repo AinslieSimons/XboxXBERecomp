@@ -2767,6 +2767,10 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
             std::memcpy(adjust.trace_range, carried_->trace_range, sizeof(adjust.trace_range));
             adjust.trace_self = carried_->trace_self;
         }
+        if (g_draw_filtered && carried_) {  // drawn again with another stage 3: still lit
+            adjust.lights = carried_->lights, adjust.lights_reg = carried_->lights_reg;
+            adjust.lights_place = carried_->lights_place, adjust.lights_normal = carried_->lights_normal;
+        }
         if (g_draw_filter && !g_draw_filtered) g_draw_filter(s, adjust);
         if (adjust.skip) return;
         if (!g_draw_filtered) perf::CountDraw(prim, count);
@@ -2792,6 +2796,7 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         lap.Mark(perf::kStTargets);
 
         DrawShaders sh = ClassifyShaders(s, a, count);
+        sh.lights = sh.prog ? adjust.LightsKey() : 0;
         if (sh.prog) EnsureProgramHash(s);
         sh.vkey = VertexKey(s, a, sh);
         EnsureVertexShader(s, a, sh);

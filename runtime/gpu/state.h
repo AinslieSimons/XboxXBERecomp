@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -314,6 +315,17 @@ struct DrawAdjust {
     // 4, w unused); trace_range: the longest ray, and how far from the pixel it starts
     bool trace_reflect = false;
     float trace_from[12] = {}, trace_turn[12] = {}, trace_range[2] = {};
+    // lights: a vertex program's draw lit by up to 4 more point or spot lights, added to its diffuse colour (oD0) before
+    // it is clamped. Each light is 4 constants from hardware register lights_reg on: place (xyz, w its reach), colour
+    // (rgb, w the fade: full to reach - fade, 0 at reach), way (xyz, the spot's middle; 0 for a point light) and the
+    // spot (x the cosine of its full core, y of its edge). In the space of input register lights_place (a place) with
+    // lights_normal the normal there (normalised in the shader)
+    uint8_t lights = 0, lights_reg = 0, lights_place = 0, lights_normal = 1;
+    uint32_t LightsKey() const {
+        return lights ? uint32_t(std::min<uint8_t>(lights, 4)) | uint32_t(lights_reg) << 8 | uint32_t(lights_place & 15) << 16 |
+                            uint32_t(lights_normal & 15) << 20
+                      : 0;
+    }
 };
 using DrawFilter = void (*)(const State&, DrawAdjust&);
 inline DrawFilter g_draw_filter = nullptr;
