@@ -57,9 +57,11 @@ namespace {
 struct RecOp {
     enum Kind : uint8_t { BeginRender, EndRender, BeginBlit, EndBlit, BlitCall, Viewport, Scissor, Pipeline, Depth, StencilRef, Cull, Fill, Winding, DepthBias, Blend,
                           VBytes, FBytes, VBuffer, FBuffer, FTexture, FSampler, Draw, DrawInst, DrawIndexed, VisMode, Accel } kind;
-    id a = nil, b = nil;
-    uint64_t n[6] = {};
-    double d[6] = {};
+    id a = nil;
+    union {  // no op reads both: 72 bytes an op rather than 120
+        uint64_t n[7] = {};
+        double d[6];
+    };
 };
 struct EncRun {
     std::vector<RecOp> ops;
@@ -107,7 +109,7 @@ struct EncRun {
     RecOp& o = [self op:RecOp::DrawInst]; o.n[0] = uint64_t(t), o.n[1] = s, o.n[2] = c, o.n[3] = ic, o.n[4] = bi;
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)c indexType:(MTLIndexType)it indexBuffer:(id)b indexBufferOffset:(NSUInteger)f instanceCount:(NSUInteger)ic baseVertex:(NSInteger)bv baseInstance:(NSUInteger)bi {
-    RecOp& o = [self op:RecOp::DrawIndexed]; o.a = b, o.n[0] = uint64_t(t), o.n[1] = c, o.n[2] = uint64_t(it), o.n[3] = f, o.n[4] = ic, o.n[5] = uint64_t(bv); o.d[0] = double(bi);
+    RecOp& o = [self op:RecOp::DrawIndexed]; o.a = b, o.n[0] = uint64_t(t), o.n[1] = c, o.n[2] = uint64_t(it), o.n[3] = f, o.n[4] = ic, o.n[5] = uint64_t(bv); o.n[6] = bi;
 }
 @end
 
@@ -164,7 +166,7 @@ void ReplayRun(EncRun& r) {
             case RecOp::Draw: [e drawPrimitives:MTLPrimitiveType(o.n[0]) vertexStart:o.n[1] vertexCount:o.n[2]]; break;
             case RecOp::DrawInst: [e drawPrimitives:MTLPrimitiveType(o.n[0]) vertexStart:o.n[1] vertexCount:o.n[2] instanceCount:o.n[3] baseInstance:o.n[4]]; break;
             case RecOp::DrawIndexed:
-                [e drawIndexedPrimitives:MTLPrimitiveType(o.n[0]) indexCount:o.n[1] indexType:MTLIndexType(o.n[2]) indexBuffer:o.a indexBufferOffset:o.n[3] instanceCount:o.n[4] baseVertex:NSInteger(o.n[5]) baseInstance:NSUInteger(o.d[0])];
+                [e drawIndexedPrimitives:MTLPrimitiveType(o.n[0]) indexCount:o.n[1] indexType:MTLIndexType(o.n[2]) indexBuffer:o.a indexBufferOffset:o.n[3] instanceCount:o.n[4] baseVertex:NSInteger(o.n[5]) baseInstance:NSUInteger(o.n[6])];
                 break;
         }
     }
@@ -744,6 +746,12 @@ private:
     bool enc_has_scissor_ = false;
     MTLViewport enc_viewport_{};
     bool enc_has_viewport_ = false;
+    // the draw's fixed function encoder state as last set in this encoder, so a draw that repeats it sets nothing
+    struct EncState {
+        bool valid = false;
+        uint32_t stencil_ref = 0, cull = 0, winding = 0, fill = 0;
+        float blend[4] = {}, bias[2] = {};
+    } enc_st_;
 
     id<MTLTexture> lut_;
     // Settings::scale_filter 2: the frame enlarged to the screen by MetalFX's spatial scaler, then the usual final pass at 1:1
@@ -916,18 +924,41 @@ bool MetalBackend::RunWanted(id<MTLTexture> colour) const {
     return !off && colour && !draw_counting_ && (!small_only || (colour.width == colour.height && colour.width <= 1400));
 }
 
+// runs come back to a small pool once their worker has replayed them: a run's list is reserved for tens of thousands of calls
+// (a world pass), several MB, which was allocated and freed again for every run (10 to 45 a frame)
+std::shared_ptr<EncRun> TakeRun() {
+    static std::mutex lock;
+    static std::vector<EncRun*> pool;
+    EncRun* r = nullptr;
+    {
+        std::lock_guard<std::mutex> l(lock);
+        if (!pool.empty()) r = pool.back(), pool.pop_back();
+    }
+    if (!r) {
+        r = new EncRun;
+        r->ops.reserve(1u << 16);  // no regrowth on the drawing thread
+        RecEnc* rec = [RecEnc new];
+        rec->run = r;
+        r->rec = rec;
+        RecBlit* blit = [RecBlit new];
+        blit->run = r;
+        r->blit = blit;
+    }
+    return std::shared_ptr<EncRun>(r, [](EncRun* x) {
+        x->ops.clear();  // keeps the room
+        x->bytes.clear();
+        x->cb = nil;
+        std::lock_guard<std::mutex> l(lock);
+        if (pool.size() < 8) pool.push_back(x);
+        else delete x;
+    });
+}
+
 void MetalBackend::StartRun() {
     Commit();  // what came before goes first
-    run_ = std::make_shared<EncRun>();
-    run_->ops.reserve(1u << 16);  // a world pass is tens of thousands of calls: no regrowth on the drawing thread
+    run_ = TakeRun();
     run_->cb = [queue_ commandBuffer];
     [run_->cb enqueue];  // its place in the GPU's order, whenever it is committed
-    RecEnc* rec = [RecEnc new];
-    rec->run = run_.get();
-    run_->rec = rec;
-    RecBlit* blit = [RecBlit new];
-    blit->run = run_.get();
-    run_->blit = blit;
     perf::Add(perf::kNCommandBuffers);
     const uint64_t frame = presents_;
     auto* last_end = &gpu_last_end_;
@@ -998,6 +1029,7 @@ void MetalBackend::EndEncoder() {
     enc_pipeline_ = nil;
     enc_depth_state_ = nil;
     enc_has_scissor_ = enc_has_viewport_ = const_bound_ = false;
+    enc_st_.valid = false;
 }
 
 id<MTLCommandBuffer> MetalBackend::Commit() {
@@ -1788,6 +1820,7 @@ void MetalBackend::FullScreen(const PassFn& f, const float* cb, uint32_t cb_floa
     [enc_ setDepthStencilState:depth];
     enc_depth_state_ = depth;
     [enc_ setStencilReferenceValue:stencil_ref];
+    enc_st_.valid = false;  // the pass's own fixed function state
     [enc_ setCullMode:MTLCullModeNone];
     [enc_ setTriangleFillMode:MTLTriangleFillModeFill];
     [enc_ setDepthBias:0 slopeScale:0 clamp:0];
@@ -3037,14 +3070,31 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         }
         id<MTLDepthStencilState> depth_state = DepthState(k);
         if (enc_depth_state_ != depth_state) [enc_ setDepthStencilState:(enc_depth_state_ = depth_state)];
-        [enc_ setStencilReferenceValue:SimpleState(s, kMStencilRef) & 0xFF];
-        float bf[4];
-        BlendFactor(s, bf);
-        [enc_ setBlendColorRed:bf[0] green:bf[1] blue:bf[2] alpha:bf[3]];
-        [enc_ setCullMode:k.cull && !p->points ? MTLCullModeBack : MTLCullModeNone];
-        [enc_ setFrontFacingWinding:k.ccw && !p->points ? MTLWindingCounterClockwise : MTLWindingClockwise];
-        [enc_ setTriangleFillMode:k.fill == kFillWireframe && !p->points ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
-        [enc_ setDepthBias:float(k.zbias) slopeScale:k.zslope clamp:0];
+        {
+            static const bool all = std::getenv("XBE_NO_STATESKIP") && *std::getenv("XBE_NO_STATESKIP") == '1';  // testing: every set made
+            EncState& e = enc_st_;
+            const bool v = e.valid && !all;
+            const uint32_t ref = SimpleState(s, kMStencilRef) & 0xFF;
+            if (!v || e.stencil_ref != ref) [enc_ setStencilReferenceValue:(e.stencil_ref = ref)];
+            float bf[4];
+            BlendFactor(s, bf);
+            if (!v || std::memcmp(e.blend, bf, sizeof bf)) {
+                [enc_ setBlendColorRed:bf[0] green:bf[1] blue:bf[2] alpha:bf[3]];
+                std::memcpy(e.blend, bf, sizeof bf);
+            }
+            const uint32_t cull = uint32_t(k.cull && !p->points ? MTLCullModeBack : MTLCullModeNone);
+            if (!v || e.cull != cull) [enc_ setCullMode:MTLCullMode(e.cull = cull)];
+            const uint32_t winding = uint32_t(k.ccw && !p->points ? MTLWindingCounterClockwise : MTLWindingClockwise);
+            if (!v || e.winding != winding) [enc_ setFrontFacingWinding:MTLWinding(e.winding = winding)];
+            const uint32_t fill = uint32_t(k.fill == kFillWireframe && !p->points ? MTLTriangleFillModeLines : MTLTriangleFillModeFill);
+            if (!v || e.fill != fill) [enc_ setTriangleFillMode:MTLTriangleFillMode(e.fill = fill)];
+            const float bias[2] = {float(k.zbias), k.zslope};
+            if (!v || std::memcmp(e.bias, bias, sizeof bias)) {
+                [enc_ setDepthBias:bias[0] slopeScale:bias[1] clamp:0];
+                std::memcpy(e.bias, bias, sizeof bias);
+            }
+            e.valid = true;
+        }
 
         GuestExtent size;
         SurfaceSize(bound_rt_ ? s.rt : s.zs, size.w, size.h);
@@ -3193,6 +3243,7 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
             [enc_ setRenderPipelineState:p_gate->state];
             [enc_ setDepthStencilState:mark];
             [enc_ setStencilReferenceValue:0x80];
+            enc_st_.valid = false;
             DrawGeometry(a, *p_gate);
             [enc_ setRenderPipelineState:p->state];
             [enc_ setDepthStencilState:traced_state];
