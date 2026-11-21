@@ -108,6 +108,7 @@ struct DrawShaders {
     bool quad = false;
     bool fixed_transform = false;  // fixed function on untransformed vertices: the shader reads matrices and lights
     FixedKey fk;
+    uint32_t lights = 0;  // a vertex program's extra lights: DrawAdjust::LightsKey
     uint64_t vkey = 0;
     uint64_t vh = 0;
     uint64_t pkey = 0;

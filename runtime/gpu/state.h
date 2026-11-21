@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -318,6 +319,17 @@ struct DrawAdjust {
     // pixel's own w), in place of the pixel shader writing it: early depth tests and hidden surface removal then skip
     // its hidden pixels (a traced car's rays among them)
     bool raster_w = false;
+    // lights: a vertex program's draw lit by up to 4 more point or spot lights, added to its diffuse colour (oD0) before
+    // it is clamped. Each light is 4 constants from hardware register lights_reg on: place (xyz, w its reach), colour
+    // (rgb, w the fade: full to reach - fade, 0 at reach), way (xyz, the spot's middle; 0 for a point light) and the
+    // spot (x the cosine of its full core, y of its edge). In the space of input register lights_place (a place) with
+    // lights_normal the normal there (normalised in the shader)
+    uint8_t lights = 0, lights_reg = 0, lights_place = 0, lights_normal = 1;
+    uint32_t LightsKey() const {
+        return lights ? uint32_t(std::min<uint8_t>(lights, 4)) | uint32_t(lights_reg) << 8 | uint32_t(lights_place & 15) << 16 |
+                            uint32_t(lights_normal & 15) << 20
+                      : 0;
+    }
 };
 // The D3D layer's marks of what it changed in its one State since the render thread last took it: State::simple and State::vsc
 // (8 KB and 3 KB, most of what is compared each draw) by 64 byte block. The render thread (render_thread.cpp SendState) then
