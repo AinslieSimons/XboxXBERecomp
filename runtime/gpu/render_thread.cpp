@@ -518,9 +518,30 @@ private:
         Cmd c{Op::State};
         size_t first = cur_->bytes.size();
         uint8_t* sent = reinterpret_cast<uint8_t*>(&sent_);
+        // gpu::g_state_marks: of State::simple and State::vsc only the blocks the D3D layer marked changed are compared
+        static const bool marks_on = [] {
+            const char* e = std::getenv("XBE_STATE_MARKS");
+            const bool on = !(e && *e == '0');
+            LOGR("render thread: %s", on ? "the state's render states and vertex constants compared where marked changed"
+                                          : "the whole state compared each draw (XBE_STATE_MARKS=0)");
+            return on;
+        }();
+        StateMarks& marks = g_state_marks;
+        const bool marked = marks_on && &s == marks.state && !marks.all;
         for (const Range& r : ranges_) {
             // whole 64 byte pieces in one pass, stopping only at one that changed; the same pieces Delta would send
             size_t off = r.off, end = r.off + r.len;
+            if (marked && (off == simple_off_ || off == vsc_off_)) {
+                const bool simple = off == simple_off_;
+                const uint64_t* bits = simple ? marks.simple : &marks.vsc;
+                const size_t blocks = simple ? 128 : 48;
+                for (size_t w = 0; w < (blocks + 63) / 64; w++)
+                    for (uint64_t m = bits[w]; m; m &= m - 1) {
+                        const size_t o = off + (w * 64 + size_t(__builtin_ctzll(m))) * 64;
+                        if (Differs64(sent + o, now + o)) Send(o, now + o, 64);
+                    }
+                off += blocks * 64;
+            }
             for (; off + 64 <= end; off += 64) {
                 if (Differs64(sent + off, now + off)) Send(off, now + off, 64);
             }
@@ -552,6 +573,12 @@ private:
             sent_.ps = s.ps;
             c.ps = int32_t(cur_->ps.size());
             cur_->ps.push_back(s.ps);
+        }
+        if (&s == marks.state) {
+            marks.simple[0] = marks.simple[1] = marks.vsc = 0;
+            marks.all = false;
+        } else {
+            marks.all = true;  // sent_ is another state's now
         }
         if (cur_->bytes.size() == first && c.vs < 0 && c.ps < 0) return;
         c.data = uint32_t(first);
@@ -954,6 +981,16 @@ private:
 
     std::unique_ptr<Backend> inner_;
     std::vector<Range> ranges_;
+    // where State::simple and State::vsc start, the first bytes of two of the ranges (SendState's marks)
+    const size_t simple_off_ = [] {
+        static const State s;
+        static_assert(sizeof(s.simple) == 128 * 64 && sizeof(s.vsc) == 48 * 64, "StateMarks' block counts");
+        return At(s, &s.simple);
+    }();
+    const size_t vsc_off_ = [] {
+        static const State s;
+        return At(s, &s.vsc);
+    }();
     const bool merge_ = [] {
         const char* e = std::getenv("XBE_MERGE_DRAWS");
         bool on = e && *e ? *e != '0' : app::kGame.merge_draws;

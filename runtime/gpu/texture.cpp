@@ -964,12 +964,12 @@ void ApplyPixelConstants(State& s, uint32_t first, uint32_t count) {
     auto mine = [&](uint32_t m) { return m >= first && m < first + count && m < 8; };
     for (uint32_t i = 0; i < 8; i++) {
         uint32_t m0 = (c0map >> (i * 4)) & 0xF, m1 = (c1map >> (i * 4)) & 0xF;
-        if (mine(m0)) s.simple[(kMPsConstant0 >> 2) + i] = PackColor(s.psc[m0]);
-        if (mine(m1)) s.simple[(kMPsConstant1 >> 2) + i] = PackColor(s.psc[m1]);
+        if (mine(m0)) s.simple[(kMPsConstant0 >> 2) + i] = PackColor(s.psc[m0]), MarkSimple(kMPsConstant0 + i * 4);
+        if (mine(m1)) s.simple[(kMPsConstant1 >> 2) + i] = PackColor(s.psc[m1]), MarkSimple(kMPsConstant1 + i * 4);
     }
-    uint32_t f0 = fmap & 0xF, f1 = (fmap >> 4) & 0xF;
-    if (mine(f0)) s.simple[kMPsFinalConstant0 >> 2] = PackColor(s.psc[f0]);
-    if (mine(f1)) s.simple[kMPsFinalConstant1 >> 2] = PackColor(s.psc[f1]);
+    uint32_t f0 = fmap & 0xF, f1 = (fmap >> 4) & 0xF;  // (marks matter only for the D3D layer's own state: gpu::g_state_marks)
+    if (mine(f0)) s.simple[kMPsFinalConstant0 >> 2] = PackColor(s.psc[f0]), MarkSimple(kMPsFinalConstant0);
+    if (mine(f1)) s.simple[kMPsFinalConstant1 >> 2] = PackColor(s.psc[f1]), MarkSimple(kMPsFinalConstant1);
 }
 
 }  // namespace gpu

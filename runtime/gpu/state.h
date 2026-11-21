@@ -319,6 +319,29 @@ struct DrawAdjust {
     // its hidden pixels (a traced car's rays among them)
     bool raster_w = false;
 };
+// The D3D layer's marks of what it changed in its one State since the render thread last took it: State::simple and State::vsc
+// (8 KB and 3 KB, most of what is compared each draw) by 64 byte block. The render thread (render_thread.cpp SendState) then
+// compares only the marked blocks of those two; the rest of the state is compared whole as before. A draw from any other State
+// (a replayed push buffer, a copy) is compared whole and makes the next one whole too. XBE_STATE_MARKS=0: off
+struct StateMarks {
+    const State* state = nullptr;  // the D3D layer's
+    uint64_t simple[2] = {};       // 128 blocks of State::simple
+    uint64_t vsc = 0;              // 48 blocks of State::vsc
+    bool all = true;               // compare everything at the next send
+};
+inline StateMarks g_state_marks;
+inline void MarkSimple(uint32_t method) {
+    const uint32_t b = (method >> 2) / 16;
+    if (b < 128) g_state_marks.simple[b >> 6] |= 1ull << (b & 63);
+}
+inline void MarkVsc(uint32_t reg, uint32_t count = 1) {
+    for (uint32_t r = reg; r < reg + count && r < 192; r++) g_state_marks.vsc |= 1ull << (r / 4);
+}
+inline void MarkAllState(const State* state) {
+    g_state_marks.state = state;
+    g_state_marks.all = true;
+}
+
 using DrawFilter = void (*)(const State&, DrawAdjust&);
 inline DrawFilter g_draw_filter = nullptr;
 // a draw with DrawAdjust::stage3 goes through the backend again with this copy of its state, and no second filter
