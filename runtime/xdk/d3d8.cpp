@@ -285,6 +285,7 @@ uint32_t NewSurface(uint32_t w, uint32_t h, uint32_t fmt, uint32_t bpp, uint32_t
 }
 
 void SyncDeferred() {
+    g_state.pass_tag = gpu::g_pass_tag;  // the pass the title is in now, for the draw about to be made
     // deferred states live in the title's memory, the inline SetRenderState and SetTextureStageState write them
     const auto& n = xdk::states::kNumbering;
     for (uint32_t i = gpu::kRsDeferredFirst; i < gpu::kRsComplexFirst; i++)

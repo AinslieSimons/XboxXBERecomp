@@ -263,7 +263,12 @@ struct State {
     // pretransformed vertices have w scaled by zscale * inv_wfar (0x1C0FC0 folds it into the matrix, 0x1C0300 into
     // the pass-through program's c0.w); a vertex program's w is its own
     float inv_wfar = 1.0f;
+    // what the title was drawing when it made the draw (gpu::g_pass_tag at the draw, set on the title's thread): the render
+    // thread runs behind the title, so a game's globals read there describe a later draw, not this one
+    uint32_t pass_tag = 0;
 };
+// set by a title's hooks on its own thread around a pass, copied into the D3D layer's State at every draw
+inline uint32_t g_pass_tag = 0;
 
 // Xbox point sprites (D3DRS_POINTSPRITEENABLE) give their coordinates to texture stage 3 alone, and a title drawing
 // them through the fixed function sets its texture and operations on stage 3 (NightFire's snow: stage 0 still held
