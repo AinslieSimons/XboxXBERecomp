@@ -81,6 +81,9 @@ void SetPassNames(std::vector<std::string> names);
 // the draw being made belongs to this pass (the title's draw filter, on the drawing thread)
 void SetPass(int pass);
 int CurrentPass();
+// a title's own byte about the draw being made (what it is drawing for), read on the title's thread at each draw while
+// recording and carried in gpu::State::pass_tag's top byte to its draw filter, which runs later on the drawing thread
+inline uint32_t (*g_draw_tag)() = nullptr;
 // and what kinds of thing draws are ("points" counts every point list, whatever the filter said)
 void SetKindNames(std::vector<std::string> names);
 void SetKind(int kind);

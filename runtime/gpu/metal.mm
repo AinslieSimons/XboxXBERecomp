@@ -715,6 +715,9 @@ private:
         uint32_t w = 0, h = 0, format = 0, zw = 0, zh = 0;
         uint8_t cload = 0, cstore = 0, zload = 0, zstore = 0;
         uint32_t draws = 0, vertices = 0;
+        // its draws by pass: one encoder often holds several passes' draws (the title's pass changes without a new target),
+        // and its time is shared among them by draws
+        uint32_t pass_draws[perf::kMaxPasses] = {};
         uint64_t vs = 0, ps = 0;
         uint32_t tex_w = 0, tex_h = 0, tex_format = 0;
         bool flat = false, blend = false;
@@ -3068,6 +3071,8 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
             }
             e.draws++;
             e.vertices += count;
+            const int pass = perf::CurrentPass();
+            if (pass >= 0 && pass < perf::kMaxPasses) e.pass_draws[pass]++;
         }
         if (enc_pipeline_ != p->state) {
             [enc_ setRenderPipelineState:(enc_pipeline_ = p->state)];
@@ -3512,9 +3517,19 @@ void MetalBackend::Present(const Surface& front) {
                 };
                 std::string rows;
                 for (uint32_t i = 0; i < passes->size(); i++) {
-                    const EncoderInfo& e = (*passes)[i];
+                    EncoderInfo& e = (*passes)[i];
                     const double vertex = span(i * 4, i * 4 + 1), fragment = e.kind == kEncBlit ? 0.0 : span(i * 4 + 2, i * 4 + 3);
-                    if (e.kind == kEncDraw) perf::GpuPass(frame_number, e.pass, vertex, fragment);
+                    if (e.kind == kEncDraw && e.draws) {
+                        // shared by the passes of its draws (by count: a GPU's timestamps mark an encoder's stages, not its draws);
+                        // encoders.csv names the pass with the most
+                        uint32_t most = 0;
+                        for (int p = 0; p < perf::kMaxPasses; p++) {
+                            if (!e.pass_draws[p]) continue;
+                            const double share = double(e.pass_draws[p]) / double(e.draws);
+                            perf::GpuPass(frame_number, p, vertex * share, fragment * share);
+                            if (e.pass_draws[p] > most) most = e.pass_draws[p], e.pass = p;
+                        }
+                    } else if (e.kind == kEncDraw) perf::GpuPass(frame_number, e.pass, vertex, fragment);
                     else perf::GpuOther(frame_number, e.kind == kEncClear ? perf::kGpuClear : e.kind == kEncPresent ? perf::kGpuPresent : perf::kGpuBlit, vertex + fragment);
                     if (write_rows) {
                         char line[320];
