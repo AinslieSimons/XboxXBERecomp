@@ -1384,7 +1384,10 @@ bool MetalBackend::BindTargets(const State& s) {
                  (unsigned long long)presents_);
         UploadTarget(*rt, s.rt);
     }
-    const bool ms = rt && MsEligible(*rt) && EnsureMs(*rt) && (!ds || EnsureMs(*ds));
+    // XBE_HUD_NO_MSAA=1 (experiment): screen-space draws onto the resolved target, not its multisampled twin, so the HUD does not
+    // load, store and resolve the full twin; its diagonal edges are not smoothed
+    static const bool hud_flat = std::getenv("XBE_HUD_NO_MSAA") && *std::getenv("XBE_HUD_NO_MSAA") == '1';
+    const bool ms = rt && !(hud_flat && draw_2d_) && MsEligible(*rt) && EnsureMs(*rt) && (!ds || EnsureMs(*ds));
     for (Target* t : {rt, ds}) {
         if (!t) continue;
         if (ms) RefreshMs(*t);
@@ -3005,9 +3008,17 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         if (!sh.vs_code || !sh.ps_code) return;
 
         PsoKey k;
-        PipelineTargets pt{.rt = bound_rt_ != nullptr, .rtfmt = bound_rt_ ? uint32_t(DXGI_FORMAT_B8G8R8A8_UNORM) : 0u, .ds = bound_ds_ != nullptr,
+        // a draw without a depth target, on the colour the open encoder draws to with its depth attached: it stays in that
+        // encoder (no depth test, stencil or write) rather than ending it and loading, storing and resolving the colour again.
+        // XBE_NO_KEEP_DEPTH=1 (testing) off
+        static const bool keep_depth_on = !(std::getenv("XBE_NO_KEEP_DEPTH") && *std::getenv("XBE_NO_KEEP_DEPTH") == '1');
+        const bool keep_depth = keep_depth_on && enc_ && !bound_ds_ && bound_rt_ && enc_depth_ &&
+                                enc_colour_ == (bound_ms_ ? bound_rt_->ms : bound_rt_->res) && !ts_probe_ && pending_clears_.empty();
+        PipelineTargets pt{.rt = bound_rt_ != nullptr, .rtfmt = bound_rt_ ? uint32_t(DXGI_FORMAT_B8G8R8A8_UNORM) : 0u, .ds = bound_ds_ != nullptr || keep_depth,
                            .ds_scale = bound_ds_ ? float(bound_ds_->h) / bound_ds_->gh : 1.0f, .samples = bound_ms_ ? msaa_ : 1};
         BuildPipelineKey(s, a, sh.vh, sh.ph, pt, k);
+        if (keep_depth)
+            k.zen = k.zwrite = k.zfunc = k.sten = k.sfunc = k.smask = k.swmask = k.sfail = k.szfail = k.spass = 0, k.zbias = 0, k.zslope = 0;
         if (!adjust.depth_test) k.zen = k.zwrite = 0;
         k.zbias += adjust.depth_bias;
         // W-buffered: the pixel shader adds the polygon offset to w (d3d12.cpp Draw)
@@ -3058,7 +3069,9 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
                             break;
                         }
         }
-        if (bound_ms_)
+        if (keep_depth) {
+            // the open encoder is drawn into as it is
+        } else if (bound_ms_)
             OpenPass(bound_rt_ ? bound_rt_->ms : nil, bound_ds_ ? bound_ds_->ms : nil, bound_rt_ ? bound_rt_->res : nil, bound_ds_ ? bound_ds_->res : nil, true);
         else
             OpenPass(bound_rt_ ? bound_rt_->res : nil, bound_ds_ ? bound_ds_->res : nil, nil, nil, true);
