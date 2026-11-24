@@ -432,9 +432,6 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
         int frames = additional / 8;
         buf.resize(size_t(frames) * 2);
         (*pull)(buf.data(), uint32_t(frames));
-        static const bool mute = std::getenv("XBE_MUTE") && *std::getenv("XBE_MUTE") == '1';  // testing: nothing from the speakers
-        if (mute) std::fill(buf.begin(), buf.end(), 0.0f);
-        SDL_PutAudioStreamData(stream, buf.data(), frames * 8);
         // XBE_AUDIO_WAV=file (testing): what the mixer hands the output, as 16 bit stereo at kRate, beside the executable
         // unless a path; its header is kept current, so the file plays even if the game is killed
         static FILE* wav = [] {
@@ -466,6 +463,10 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
             std::fwrite(h, 1, 44, wav);
             std::fflush(wav);
         }
+        // testing: nothing from the speakers (after the recording, which keeps the sound)
+        static const bool mute = std::getenv("XBE_MUTE") && *std::getenv("XBE_MUTE") == '1';
+        if (mute) std::fill(buf.begin(), buf.end(), 0.0f);
+        SDL_PutAudioStreamData(stream, buf.data(), frames * 8);
     };
     SDL_AudioStream* s = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, cb, nullptr);
     if (!s) {
