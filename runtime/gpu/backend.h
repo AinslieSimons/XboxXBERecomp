@@ -116,9 +116,10 @@ inline std::atomic<float> g_small_target_factor{1.0f};
 // title's own small passes: PGR2's street light shadow maps); 0 none
 inline std::atomic<uint32_t> g_fixed_scale_lo{0}, g_fixed_scale_hi{0};
 inline std::atomic<float> g_fixed_scale{1.0f};
-// a second such range with a factor of its own (PGR2's car self shadow maps)
+// a second such range (PGR2's car self shadow maps), its targets made this many renderer pixels wide whatever their
+// guest size, from 1 to 4 times it
 inline std::atomic<uint32_t> g_fixed_scale2_lo{0}, g_fixed_scale2_hi{0};
-inline std::atomic<float> g_fixed_scale2{1.0f};
+inline std::atomic<uint32_t> g_fixed_pixels2{2048};
 inline bool FixedScale2(uint32_t data) { return data && data >= g_fixed_scale2_lo.load() && data < g_fixed_scale2_hi.load(); }
 inline bool FixedScale(uint32_t data) {
     return (data && data >= g_fixed_scale_lo.load() && data < g_fixed_scale_hi.load()) || FixedScale2(data);

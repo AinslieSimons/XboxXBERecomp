@@ -1287,7 +1287,8 @@ void MetalBackend::RefreshMs(Target& t) {
 bool MetalBackend::CreateTarget(Target& t) {
     const float small = t.data && (t.data == g_small_target[0].load() || t.data == g_small_target[1].load()) ? small_factor_ : 1.0f;
     if (FixedScale(t.data)) {
-        const float f = std::clamp(FixedScale2(t.data) ? g_fixed_scale2.load() : g_fixed_scale.load(), 0.25f, 4.0f);
+        const float f = FixedScale2(t.data) ? std::clamp(float(g_fixed_pixels2.load()) / float(std::max(1u, t.gw)), 1.0f, 4.0f)
+                                           : std::clamp(g_fixed_scale.load(), 0.25f, 4.0f);
         t.w = std::max(1u, uint32_t(std::lround(t.gw * f)));
         t.h = std::max(1u, uint32_t(std::lround(t.gh * f)));
     } else {
