@@ -677,6 +677,9 @@ private:
     void UploadConstants(const State& s, const DrawShaders& sh, const PsoKey& k, const DrawTextures& stages, GuestExtent size,
                          DrawConstants& c);
     id<MTLTexture> Dummy(const TexInfo& info);
+    // DrawAdjust::self_map: the target the guest depth texture names, or nil
+    id<MTLTexture> SelfMapTexture(uint32_t header);
+    id<MTLSamplerState> self_sampler_;
     void DrawGeometry(const Assembled& a, const Pipeline& p);
     // visibility tests
     float SamplesPerPixel() const;
@@ -912,6 +915,7 @@ bool MetalBackend::Init(uint32_t width, uint32_t height) {
         dummy_depth_ = [dev_ newTextureWithDescriptor:td];
         ui_ = ImGui_ImplMetal_Init(dev_);
         trace_ok_ = dev_.supportsRaytracing && dev_.supportsRaytracingFromRender;
+        g_self_shadow_backend = true;
         OpenCache();
         LOGR("metal: drawing with %s, %ux%u guest, render scale %.3f%s", dev_.name.UTF8String, width, height, scale_,
              trace_ok_ ? ", rays traced from fragment shaders" : ", no ray tracing from fragment shaders");
@@ -1283,7 +1287,7 @@ void MetalBackend::RefreshMs(Target& t) {
 bool MetalBackend::CreateTarget(Target& t) {
     const float small = t.data && (t.data == g_small_target[0].load() || t.data == g_small_target[1].load()) ? small_factor_ : 1.0f;
     if (FixedScale(t.data)) {
-        const float f = std::clamp(g_fixed_scale.load(), 0.25f, 4.0f);
+        const float f = std::clamp(FixedScale2(t.data) ? g_fixed_scale2.load() : g_fixed_scale.load(), 0.25f, 4.0f);
         t.w = std::max(1u, uint32_t(std::lround(t.gw * f)));
         t.h = std::max(1u, uint32_t(std::lround(t.gh * f)));
     } else {
@@ -2352,6 +2356,27 @@ id<MTLTexture> MetalBackend::BindTexture(const State& s, int stage, DrawTextures
     return BindGuestTexture(s, stage, d, fi, stages);
 }
 
+id<MTLTexture> MetalBackend::SelfMapTexture(uint32_t header) {
+    TextureDesc d;
+    if (!header || !Describe(header, d) || !Format(d.format).depth) return nil;
+    auto it = targets_.find(SizedTargetKey(d.data, true, d.width, d.height));
+    if (it == targets_.end() && d.linear) {
+        it = targets_.find(TargetMapKey(d.data, true));
+        if (it != targets_.end() && (it->second.gw < d.width || it->second.gh < d.height)) it = targets_.end();
+    }
+    if (it == targets_.end() || !it->second.depth || &it->second == draw_ds_) return nil;
+    FlushClear(it->second);
+    target_used_[d.data] = presents_;
+    if (!self_sampler_) {
+        MTLSamplerDescriptor* sd = [MTLSamplerDescriptor new];
+        sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+        sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        sd.compareFunction = MTLCompareFunctionLessEqual;  // lit where no farther from the light than the map has
+        self_sampler_ = [dev_ newSamplerStateWithDescriptor:sd];
+    }
+    return it->second.res;
+}
+
 id<MTLTexture> MetalBackend::Dummy(const TexInfo& info) {
     if (info.shadow) return dummy_depth_;
     if (info.kind == kTex3D) return dummy_3d_;
@@ -2904,6 +2929,12 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
             adjust.trace_self = carried_->trace_self;
         }
         if (g_draw_filtered && carried_) adjust.raster_w = carried_->raster_w;  // and its depth from the vertices
+        if (g_draw_filtered && carried_ && carried_->self_map) {  // drawn again with another stage 3: still shadowed
+            adjust.self_map = carried_->self_map, adjust.self_size = carried_->self_size, adjust.self_debug = carried_->self_debug;
+            std::memcpy(adjust.self_from, carried_->self_from, sizeof(adjust.self_from));
+            std::memcpy(adjust.self_matrix, carried_->self_matrix, sizeof(adjust.self_matrix));
+            std::memcpy(adjust.self_tune, carried_->self_tune, sizeof(adjust.self_tune));
+        }
         if (g_draw_filtered && carried_) {  // drawn again with another stage 3: still lit
             adjust.lights = carried_->lights, adjust.lights_reg = carried_->lights_reg;
             adjust.lights_place = carried_->lights_place, adjust.lights_normal = carried_->lights_normal;
@@ -2944,6 +2975,7 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         draw_2d_ = a.pretransformed || ScreenDraw(s);
         lap.Mark(perf::kStShaders);
         for (int i = 0; i < 4; i++) stages.tex[i] = BindTexture(s, i, stages);
+        id<MTLTexture> self_map = adjust.self_map && adjust.self_size > 0 ? SelfMapTexture(adjust.self_map) : nil;
         lap.Mark(perf::kStTextures);
         if (!BindTargets(s)) return;
         lap.Mark(perf::kStTargets);
@@ -2953,6 +2985,9 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         const float ao_strength = ao::g_strength.load(std::memory_order_relaxed);
         const bool baked = ao::g_draw && ao_strength > 0 && !draw_2d_ && ao::Triangles();
         if (baked) pk.ao = 1;
+        // DrawAdjust::self_map: where the title's own pixel shader compares a depth map at stage 1 (PS_TEXTUREMODES 2 for a
+        // depth texture) the self shadow takes its place, else it shades v0
+        if (self_map && pk.programmable && !draw_2d_) pk.self = pk.tex[1].shadow && ((pk.tex_modes >> 5) & 0x1F) == 2 ? 1 : 2;
         bool traced = adjust.trace_reflect && trace_live_ >= 0 && pk.programmable && pk.tex[3].kind == kTexCube && !pk.tex[3].shadow;
         // the draw's car against the other objects' boxes grown by the ray's reach: none near, the draw is not traced;
         // up to four, the rays test those alone (DrawConstants::tbox); more, every box. XBE_TRACE_DRAWCULL=0 (testing) off
@@ -3168,12 +3203,28 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
                 std::memcpy(c.tbox, own_box, sizeof(own_box));
             }
         }
+        if (pk.self) {
+            // as traced above: the filter's place from console pixels, here from the target's own
+            const Target* tb = bound_rt_ ? bound_rt_ : bound_ds_;
+            const float px = float(tb->w) / size.w, py = float(tb->h) / size.h;
+            for (int r = 0; r < 3; r++) {
+                const float* f = adjust.self_from + r * 4;
+                c.selfp[r][0] = f[0] / px, c.selfp[r][1] = f[1] / py, c.selfp[r][2] = f[2], c.selfp[r][3] = f[3];
+            }
+            std::memcpy(c.selfm, adjust.self_matrix, sizeof(c.selfm));
+            std::memcpy(c.selfk, adjust.self_tune, sizeof(c.selfk));
+            c.selfs[0] = 1.0f / adjust.self_size, c.selfs[1] = 65535.0f, c.selfs[2] = adjust.self_debug;
+        }
         lap.Mark(perf::kStEncoderState);
         UploadConstants(s, sh, k, stages, size, c);
         lap.Mark(perf::kStConstants);
         if (baked) {
             [enc_ setFragmentBuffer:ao::Triangles() offset:0 atIndex:3];
             [enc_ setFragmentBuffer:ao::Values() offset:0 atIndex:4];
+        }
+        if (pk.self) {
+            [enc_ setFragmentTexture:self_map atIndex:24];
+            [enc_ setFragmentSamplerState:self_sampler_ atIndex:4];
         }
         if (traced) {
             [enc_ setFragmentAccelerationStructure:trace_[trace_live_].as atBufferIndex:1];

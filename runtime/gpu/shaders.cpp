@@ -69,6 +69,10 @@ const char* kCommonTail = R"(    float4 spread[4];
     float4 trace[8];  // kTexTraced
     float4 aoc;  // PixelKey::ao
     float4 tbox[8];  // kTexTraced: the draw's own boxes
+    float4 selfp[3];  // PixelKey::self
+    float4 selfm[4];
+    float4 selfk;
+    float4 selfs;
 };
 )";
 
@@ -552,6 +556,47 @@ float bakedao_at(uint prim, float3 bary, const device uint2* tri, const device u
     else if (a + b <= 1) v = bakedao_one(val, t.x, n, r, c) * (1 - a - b) + bakedao_one(val, t.x, n, r + 1, c) * a + bakedao_one(val, t.x, n, r, c + 1) * b;
     else v = bakedao_one(val, t.x, n, r + 1, c + 1) * (a + b - 1) + bakedao_one(val, t.x, n, r + 1, c) * (1 - b) + bakedao_one(val, t.x, n, r, c + 1) * (1 - a);
     return mix(1.0, v / 255.0, aoc.y);
+}
+)";
+
+// PixelKey::self: how much of the sun reaches the pixel past its own car, 0 none to 1 (less selfk.w's share). The pixel's
+// place in the map's view comes back from its screen position and w, its facing from the places of the pixels beside it,
+// and the way to the sun and a map texel's size from the matrix itself: the way along which the map's x and y do not change
+// (turned the way its depth falls), and how fast they change across a metre. The place compared is moved off the surface
+// along its normal, more where the sun grazes it, and a little toward the sun; nine comparisons, each the sampler's blend
+// of four, weighted to the middle
+const char* kPsSelfShadow = R"(
+float selfshadow(Texture2D<float> t, SamplerComparisonState s, float2 px, float w) {
+    float3 u = float3(px * w, w);
+    float3 p = float3(dot(selfp[0].xyz, u) + selfp[0].w, dot(selfp[1].xyz, u) + selfp[1].w, dot(selfp[2].xyz, u) + selfp[2].w);
+    float3 n = cross(ddx(p), ddy(p));
+    float len = length(n);
+    if (len > 0) n /= len;
+    if (dot(n, p) > 0) n = -n;
+    float4 p1 = float4(p, 1);
+    float4 h = float4(dot(selfm[0], p1), dot(selfm[1], p1), dot(selfm[2], p1), dot(selfm[3], p1));
+    if (!(abs(h.w) > 1e-6)) return 1;
+    float3 q = h.xyz / h.w;
+    float3 gu = (selfm[0].xyz - q.x * selfm[3].xyz) / h.w;
+    float3 gv = (selfm[1].xyz - q.y * selfm[3].xyz) / h.w;
+    float3 gd = (selfm[2].xyz - q.z * selfm[3].xyz) / h.w;
+    float3 sun = cross(gu, gv);
+    float sunlen = length(sun), texels = max(length(gu), length(gv));
+    if (!(sunlen > 0) || !(texels > 1e-6)) return 1;
+    sun /= sunlen;
+    if (dot(gd, sun) > 0) sun = -sun;
+    float texel = 1 / texels;
+    float3 moved = p + n * (texel * selfk.x * (1.5 - saturate(dot(n, sun)))) + sun * (texel * selfk.y);
+    p1 = float4(moved, 1);
+    h = float4(dot(selfm[0], p1), dot(selfm[1], p1), dot(selfm[2], p1), dot(selfm[3], p1));
+    q = h.xyz / h.w;
+    float2 uv = q.xy * selfs.x;
+    if (uv.x < 0 || uv.y < 0 || uv.x > 1 || uv.y > 1) return 1;
+    float z = saturate(q.z / selfs.y), spacing = selfk.z * selfs.x, lit = 0;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++)
+            lit += float((2 - abs(x)) * (2 - abs(y))) * t.SampleCmpLevelZero(s, uv + float2(float(x), float(y)) * spacing, z);
+    return 1 - selfk.w * (1 - lit / 16);
 }
 )";
 
@@ -1158,6 +1203,8 @@ std::string PixelHlsl(const PixelKey& k) {
             break;
         }
     if (k.ao) s += std::string("TexAo bakedao : register(t9);\n") + kPsBakedAo;
+    // t24: past the traced scene's textures (from 8)
+    if (k.self) s += std::string("Texture2D<float> selfmap : register(t24);\nSamplerComparisonState selfsmp : register(s4);\n") + kPsSelfShadow;
     if (k.wbuf) {
         // the NV2A's Z_PERSPECTIVE: the pixel's w, the polygon offset in its units and its slope, stored whole (xemu
         // interpolates w linearly on the screen, which puts long triangles reaching the camera in front of everything)
@@ -1176,11 +1223,15 @@ std::string PixelHlsl(const PixelKey& k) {
     s += "    float4 fogin = float4(fogcolor.rgb, saturate(i.fogamt));\n";
     std::string body;
     if (k.ao) body += "float aov = bakedao_at(bakedao_prim, bakedao_bary, bakedao_tri, bakedao_val);\n";
+    // first, while every pixel of a quad is still there for its derivatives
+    if (k.self) body += "float selflit = selfshadow(selfmap, selfsmp, i.pos.xy, i.wlin);\n";
+    if (k.self == 2) body += "v0.rgb *= selflit;\n";
     if (k.programmable) {
         // each stage's value as the console gives it before a later stage reads it (texbem, texm3x* ...)
         for (int i = 0; i < 4; i++) {
             body += TexFetch(k, i);
             body += Hooks().Fetched(k.tex[i], i);
+            if (k.self == 1 && i == 1) body += "t1 = float4(selflit, selflit, selflit, selflit);\n";
             uint32_t m = (k.tex_modes >> (i * 5)) & 0x1F;
             bool fetch = m && m != 4 && m != 5 && m != 0xA && m != 0x11;
             if (fetch && (k.tex[i].flags & kTexDepthBytes))
@@ -1254,6 +1305,7 @@ std::string PixelHlsl(const PixelKey& k) {
         body += "float4 outc = float4(lerp(fogin.rgb, cur.rgb, fogin.a), cur.a);\n";
     }
     if (k.ao) body += "if (aoc.w == 1) outc = float4(aov, aov, aov, 1);\n";  // XBE_AO_DEBUG=1: the occlusion alone
+    if (k.self) body += "if (selfs.z != 0) outc = float4(selflit, selflit, selflit, 1);\n";
     for (int i = 0; i < 4; i++)  // XBE_TRACE_DEBUG: the trace's own picture, whatever the combiners make of it
         if (k.tex[i].flags & kTexTraced) body += F("if (trace[3].w != 0) outc = float4(t%d.rgb, 1);\n", i);
     body += (k.coverage ? F("cov = alphacover(outc.a, %u);\n", k.coverage) : std::string("alphatest(outc.a);\n")) + Hooks().Output() + "return outc;\n}\n";

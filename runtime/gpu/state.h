@@ -324,6 +324,15 @@ struct DrawAdjust {
     // pixel's own w), in place of the pixel shader writing it: early depth tests and hidden surface removal then skip
     // its hidden pixels (a traced car's rays among them)
     bool raster_w = false;
+    // self_map: the draw shadows itself in the sun from this guest depth texture, on a backend that has it (Metal).
+    // self_from: the pixel's place in the view the map was drawn for (3 rows of 4) of (x w, y w, w, 1), as trace_from;
+    // self_matrix: that place (and 1) to the map, four dot products: x and y in the map's texels (self_size across) and
+    // the depth in D16 units, all over the fourth. In place of stage 1's depth comparison where the draw has one (the
+    // title's own sun shadow, applied as its combiners apply it), else the diffuse colour (v0) times it. self_tune: how
+    // far the compared place moves along the surface's normal and toward the light, and the filter's tap spacing, all in
+    // map texels; [3] how much of the light the shadow takes (0 to 1). self_debug 1: the shadow alone as the colour
+    uint32_t self_map = 0;
+    float self_from[12] = {}, self_matrix[16] = {}, self_tune[4] = {}, self_size = 0, self_debug = 0;
     // lights: a vertex program's draw lit by up to 4 more point or spot lights, added to its diffuse colour (oD0) before
     // it is clamped. Each light is 4 constants from hardware register lights_reg on: place (xyz, w its reach), colour
     // (rgb, w the fade: full to reach - fade, 0 at reach), way (xyz, the spot's middle; 0 for a point light) and the

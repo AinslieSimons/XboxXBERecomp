@@ -116,7 +116,15 @@ inline std::atomic<float> g_small_target_factor{1.0f};
 // title's own small passes: PGR2's street light shadow maps); 0 none
 inline std::atomic<uint32_t> g_fixed_scale_lo{0}, g_fixed_scale_hi{0};
 inline std::atomic<float> g_fixed_scale{1.0f};
-inline bool FixedScale(uint32_t data) { return data && data >= g_fixed_scale_lo.load() && data < g_fixed_scale_hi.load(); }
+// a second such range with a factor of its own (PGR2's car self shadow maps)
+inline std::atomic<uint32_t> g_fixed_scale2_lo{0}, g_fixed_scale2_hi{0};
+inline std::atomic<float> g_fixed_scale2{1.0f};
+inline bool FixedScale2(uint32_t data) { return data && data >= g_fixed_scale2_lo.load() && data < g_fixed_scale2_hi.load(); }
+inline bool FixedScale(uint32_t data) {
+    return (data && data >= g_fixed_scale_lo.load() && data < g_fixed_scale_hi.load()) || FixedScale2(data);
+}
+// the backend reads DrawAdjust::self_map (set by it at its start): a title need not make the maps otherwise
+inline std::atomic<bool> g_self_shadow_backend{false};
 inline std::atomic<uint32_t> g_shaders_compiled{0};  // D3DCompile calls (the shader cache missed), for the frames lines
 
 // F3: save the next frame, every draw and target, under diag::CaptureDir

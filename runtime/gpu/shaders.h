@@ -60,6 +60,7 @@ struct PixelKey {
     uint32_t coverage = 0;   // Settings::alpha_coverage: the target's samples, an alpha test becomes partial coverage
     uint32_t trace_gate = 0; // kTexTraced's gate draw (MetalBackend): no ray, the pixel discarded unless its ray meets a box
     uint32_t ao = 0;         // baked occlusion (gpu/baked_ao.h, Metal): the colour before fog times it, by DrawConstants::aoc
+    uint32_t self = 0;       // DrawAdjust::self_map (Metal): 1 in place of stage 1's depth comparison, 2 v0's colour times it
     bool operator==(const PixelKey& o) const;
 };
 
@@ -158,6 +159,13 @@ struct DrawConstants {
     // kTexTraced: up to four boxes of the draw's own (trace[7].w below 0: -trace[7].w of them), each lo.xyz hi.x then
     // hi.yz (MetalBackend's per draw cull)
     float tbox[8][4];
+    // PixelKey::self: the pixel's place in the map's view from (x w, y w, w, 1), x and y the host pixel; that place to the
+    // map (DrawAdjust::self_matrix); the normal and light offsets and the tap spacing in map texels, and the strength;
+    // 1 / the map's size, its greatest depth, 1 the shadow alone as the colour
+    float selfp[3][4];
+    float selfm[4][4];
+    float selfk[4];
+    float selfs[4];
 };
 
 }  // namespace gpu
