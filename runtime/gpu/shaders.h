@@ -61,6 +61,7 @@ struct PixelKey {
     uint32_t trace_gate = 0; // kTexTraced's gate draw (MetalBackend): no ray, the pixel discarded unless its ray meets a box
     uint32_t ao = 0;         // baked occlusion (gpu/baked_ao.h, Metal): the colour before fog times it, by DrawConstants::aoc
     uint32_t sun = 0;        // DrawAdjust::sun_receive (Metal): v0's colour darkened by gpu/sun_shadow.h's maps
+    uint32_t pick = 0;       // ao::g_view 12 (Metal, testing): the colour replaced by DrawConstants::pick
     uint32_t self = 0;       // DrawAdjust::self_map (Metal): 1 in place of stage 1's depth comparison, 2 v0's colour times it; 3 self_lamps
     bool operator==(const PixelKey& o) const;
 };
@@ -175,6 +176,7 @@ struct DrawConstants {
     float sund[4];
     float sunk[4];
     float suns[4];
+    float pick[4];  // PixelKey::pick
 };
 
 }  // namespace gpu

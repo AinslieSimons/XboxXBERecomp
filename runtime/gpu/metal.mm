@@ -3045,6 +3045,22 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
             return;
         }
         if (baked) pk.ao = 1;
+        // ao::g_view 12 (testing): each kind of 3D draw in a flat colour of its own, named in the log, to find what
+        // draws a thing on screen. A kind is the vertex program and the state that tells its draws apart
+        int pick = 0;
+        if (ao_view == 12 && !draw_2d_ && DepthTested(s)) {
+            const uint64_t program = (s.vs_handle & 1) && s.vs ? s.vs->hash : s.vs_handle;
+            const uint32_t kind[6] = {uint32_t(program), uint32_t(program >> 32), uint32_t(s.input_active),
+                                      s.simple[kMAlphaTestEnable >> 2] | s.simple[kMBlendEnable >> 2] << 1 | s.simple[kMZWriteEnable >> 2] << 2,
+                                      pk.tex_modes, pk.programmable};
+            static std::unordered_map<uint64_t, int> kinds;
+            auto [it, added] = kinds.try_emplace(Hash(kind, sizeof kind), int(kinds.size()) + 1);
+            pick = it->second, pk.pick = 1;
+            if (added)
+                LOGR("draw pick %d: program %016llX, handle %08X, input %u, alpha test %u, blend %u, z write %u, texture modes %05X, pixel program %u",
+                     pick, (unsigned long long)program, s.vs_handle, kind[2], s.simple[kMAlphaTestEnable >> 2], s.simple[kMBlendEnable >> 2],
+                     s.simple[kMZWriteEnable >> 2], pk.tex_modes, pk.programmable);
+        }
         if (adjust.sun_receive && !draw_2d_ && !s.simple[kMBlendEnable >> 2] && sun::Ready()) pk.sun = 1;
         // DrawAdjust::self_map: where the title's own pixel shader compares a depth map at stage 1 (PS_TEXTUREMODES 2 for a
         // depth texture) the self shadow takes its place, else it shades v0
@@ -3291,6 +3307,8 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
             c.sunk[3] = std::clamp(sun::g_strength.load(std::memory_order_relaxed), 0.0f, 1.0f);
             c.suns[0] = float(sun::g_debug.load(std::memory_order_relaxed)), c.suns[1] = per_metre;
         }
+        if (pick)  // five levels a channel, told apart after the gamma ramp: red the 25s, green the 5s
+            c.pick[0] = float(pick / 25 % 5) / 4, c.pick[1] = float(pick / 5 % 5) / 4, c.pick[2] = float(pick % 5) / 4;
         lap.Mark(perf::kStEncoderState);
         UploadConstants(s, sh, k, stages, size, c);
         lap.Mark(perf::kStConstants);

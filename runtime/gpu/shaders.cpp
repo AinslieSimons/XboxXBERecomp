@@ -78,6 +78,7 @@ const char* kCommonTail = R"(    float4 spread[4];
     float4 sund;
     float4 sunk;
     float4 suns;
+    float4 pick;  // PixelKey::pick
 };
 )";
 
@@ -1407,6 +1408,7 @@ std::string PixelHlsl(const PixelKey& k) {
         body += "if (suns.x == 3) outc.rgb = lerp(float3(0.1, 0.2, 1), float3(1, 1, 1), sunlit.y);\n";
     if (k.sun)  // the pixel's place: green and blue 1 m stripes along x and z, red its height from 4 to 20 m
         body += "if (suns.x == 2) { float3 at = sunplace(i.pos.xy, i.wlin); outc.rgb = float3(saturate((at.y - 4) / 16), step(frac(at.x), 0.5), step(frac(at.z), 0.5)); }\n";
+    if (k.pick) body += "outc.rgb = pick.rgb;\n";  // alpha kept: cut outs stay cut out
     for (int i = 0; i < 4; i++)  // XBE_TRACE_DEBUG: the trace's own picture, whatever the combiners make of it
         if (k.tex[i].flags & kTexTraced) body += F("if (trace[3].w != 0) outc = float4(t%d.rgb, 1);\n", i);
     body += (k.coverage ? F("cov = alphacover(outc.a, %u);\n", k.coverage) : std::string("alphatest(outc.a);\n")) + Hooks().Output() + "return outc;\n}\n";
