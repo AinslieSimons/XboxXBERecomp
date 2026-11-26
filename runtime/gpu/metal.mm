@@ -3654,6 +3654,7 @@ void MetalBackend::Present(const Surface& front) {
             // F12 (or every XBE_SHOT_EVERY frames, testing): the frame as shown, before the interface
             static const uint64_t shot_every = std::getenv("XBE_SHOT_EVERY") ? std::strtoull(std::getenv("XBE_SHOT_EVERY"), nullptr, 10) : 0;
             if (app::TakeScreenshotRequest()) {
+                sun::Snapshot();
                 std::vector<uint8_t> shot;
                 if (ReadBack(drawable.texture, uint32_t(w), uint32_t(h), shot)) app::SaveScreenshot(std::move(shot), uint32_t(w), uint32_t(h));
                 d.colorAttachments[0].loadAction = MTLLoadActionLoad;

@@ -23,6 +23,9 @@ inline std::atomic<uint32_t> g_debug{0};
 void SetScene(uint32_t scene);
 // the way the sun's light travels, and the viewer's place: the map is drawn around it (metres, y up)
 void SetView(const float travel[3], const float eye[3]);
+// testing, the renderer's thread: the camera of the draws that receive, for Snapshot: rows 0 to 11 take a place (and 1)
+// to the program's x, y and w; then the console pixel's scale x, y and offset x, y
+void SetLens(const float lens[16]);
 // floats / 9 triangles in world coordinates, wound either way; dropped when the layer is full
 void AddCasters(uint32_t scene, Layer layer, const float* xyz, size_t floats);
 
@@ -33,6 +36,9 @@ void AddCasters(uint32_t scene, Layer layer, const float* xyz, size_t floats);
 namespace gpu::sun {
 // the renderer's thread, between its passes (once a frame): the maps drawn again where the view or the casters moved on
 void Render(id<MTLDevice> dev, id<MTLCommandBuffer> cb);
+// XBE_SUN_DUMP=file (testing), as a screenshot is taken: file.N holds the map's centre and sun travel (3 floats each),
+// the two triangle counts (u32), each layer's triangles, then the frame's SetLens. Game geometry: keep local
+void Snapshot();
 // whether there is a drawn map to read
 bool Ready();
 id<MTLTexture> Maps();  // depth, kLayers slices

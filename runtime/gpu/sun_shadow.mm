@@ -50,6 +50,7 @@ struct Store {
     float matrix[12] = {};
     bool ready = false, fresh = false, failed = false;
     uint64_t frame = 0, drawn_at = 0, draws = 0;
+    float lens[16] = {};  // SetLens, the renderer's thread
 };
 Store& S() {
     static Store* s = new Store;
@@ -108,6 +109,24 @@ void AddCasters(uint32_t scene, Layer layer, const float* xyz, size_t floats) {
     std::lock_guard lock(s.mu);
     if (!scene || scene != s.scene || s.pending[layer].size() / 9 >= kCapacity) return;
     s.pending[layer].insert(s.pending[layer].end(), xyz, xyz + floats / 9 * 9);
+}
+
+void SetLens(const float lens[16]) { std::memcpy(S().lens, lens, sizeof S().lens); }
+
+void Snapshot() {
+    static const char* file = std::getenv("XBE_SUN_DUMP");
+    if (!file || !*file) return;
+    Store& s = S();
+    static int taken = 0;
+    const std::string path = std::string(file) + "." + std::to_string(taken++);
+    std::FILE* out = std::fopen(path.c_str(), "wb");
+    if (!out) return;
+    const uint32_t n[2] = {uint32_t(s.count[0]), uint32_t(s.count[1])};
+    std::fwrite(s.centre, 4, 3, out), std::fwrite(s.drawn_travel, 4, 3, out), std::fwrite(n, 4, 2, out);
+    for (int l = 0; l < kLayers && s.triangles[l]; l++) std::fwrite(s.triangles[l].contents, 36, s.count[l], out);
+    std::fwrite(s.lens, 4, 16, out);
+    std::fclose(out);
+    LOGR("sun shadows: this frame's casters and camera written to %s", path.c_str());
 }
 
 bool Ready() { return S().ready; }
@@ -196,19 +215,6 @@ void Render(id<MTLDevice> dev, id<MTLCommandBuffer> cb) {
             [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:s.count[l] * 3];
         }
         [e endEncoding];
-    }
-    // XBE_SUN_DUMP=file (testing): the casters and the viewer at each drawing of the maps, the last 12 in file.0 to .11:
-    // eye, travel (3 floats each), the two triangle counts (u32), then each layer's triangles. Game geometry: keep local
-    if (static const char* dump = std::getenv("XBE_SUN_DUMP"); dump && *dump) {
-        const std::string path = std::string(dump) + "." + std::to_string(s.draws % 12);
-        LOGR("sun shadows: map %llu, eye %.1f %.1f %.1f, dumped to .%llu", (unsigned long long)s.draws + 1, eye[0], eye[1], eye[2],
-             (unsigned long long)(s.draws % 12));
-        if (std::FILE* out = std::fopen(path.c_str(), "wb")) {
-            const uint32_t n[2] = {uint32_t(s.count[0]), uint32_t(s.count[1])};
-            std::fwrite(eye, 4, 3, out), std::fwrite(travel, 4, 3, out), std::fwrite(n, 4, 2, out);
-            for (int l = 0; l < kLayers; l++) std::fwrite(s.triangles[l].contents, 36, s.count[l], out);
-            std::fclose(out);
-        }
     }
     std::memcpy(s.matrix, m, sizeof m);
     std::memcpy(s.centre, eye, 12);
