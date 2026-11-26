@@ -333,6 +333,10 @@ struct DrawAdjust {
     // pixel's own w), in place of the pixel shader writing it: early depth tests and hidden surface removal then skip
     // its hidden pixels (a traced car's rays among them)
     bool raster_w = false;
+    // sun_receive: the draw is of the static world, shadowed by the sun's maps on a backend that has them (Metal,
+    // gpu/sun_shadow.h). sun_from: the pixel's place in the world (3 rows of 4) of (x w, y w, w, 1), as trace_from
+    bool sun_receive = false;
+    float sun_from[12] = {};
     // self_map: the draw shadows itself in the sun from this guest depth texture, on a backend that has it (Metal).
     // self_from: the pixel's place in the view the map was drawn for (3 rows of 4) of (x w, y w, w, 1), as trace_from;
     // self_matrix: that place (and 1) to the map, four dot products: x and y in the map's texels (self_size across) and

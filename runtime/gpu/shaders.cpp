@@ -73,6 +73,11 @@ const char* kCommonTail = R"(    float4 spread[4];
     float4 selfm[4];
     float4 selfk;
     float4 selfs;
+    float4 sunp[3];  // PixelKey::sun
+    float4 sunm[3];
+    float4 sund;
+    float4 sunk;
+    float4 suns;
 };
 )";
 
@@ -603,6 +608,36 @@ float selfshadow(Texture2D<float> t, SamplerComparisonState s, float2 px, float 
 // PixelKey::self 3 (Metal's own text): the same for several lights, selfs.w of them, each five float4 in rows: its
 // matrix, then its weight and 1 / its map's size. Four comparisons a light, as their shadows are soft ones laid over each
 // other; what is left is 1 less every shadowed light's weight
+// PixelKey::sun, written for Metal: how much of the sun reaches the pixel past each layer's casters (x held, y new)
+const char* kPsSun = R"(
+float3 sunplace(float2 px, float w) {
+    float3 u = float3(px * w, w);
+    return float3(dot(sunp[0].xyz, u) + sunp[0].w, dot(sunp[1].xyz, u) + sunp[1].w, dot(sunp[2].xyz, u) + sunp[2].w);
+}
+float2 sunterms(depth2d_array<float> maps, sampler s, float2 px, float w) {
+    float3 p = sunplace(px, w);
+    float3 n = cross(ddx(p), ddy(p));
+    float len = length(n);
+    if (len > 0) n /= len;
+    if (dot(n, sund.xyz) < 0) n = -n;
+    float3 moved = p + n * (sund.w * (2.0 - saturate(dot(n, sund.xyz)))) + sund.xyz * (sund.w * 1.5);
+    float4 p1 = float4(moved, 1);
+    float2 uv = float2(dot(sunm[0], p1), dot(sunm[1], p1));
+    float z = dot(sunm[2], p1) - 0.05 * suns.y;
+    float edge = min(min(uv.x, uv.y), min(1 - uv.x, 1 - uv.y));
+    if (!(edge > 0) || !(z < 1)) return float2(1, 1);
+    float texel = 1.0 / float(maps.get_width());
+    float2 lit = 0;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+            float2 at = uv + float2(float(x), float(y)) * texel;
+            float weight = float((2 - abs(x)) * (2 - abs(y))) / 16.0;
+            lit += weight * float2(maps.sample_compare(s, at, 0, z, level(0)), maps.sample_compare(s, at, 1, z, level(0)));
+        }
+    return mix(float2(1, 1), lit, saturate(edge / 0.08));
+}
+)";
+
 const char* kPsSelfLamps = R"(
 float selflamps(array<depth2d<float>, 16> maps, const device float4* rows, sampler s, float2 px, float w) {
     float3 u = float3(px * w, w);
@@ -1247,6 +1282,7 @@ std::string PixelHlsl(const PixelKey& k) {
             break;
         }
     if (k.ao) s += std::string("TexAo bakedao : register(t9);\n") + kPsBakedAo;
+    if (k.sun) s += std::string("TexSun sunmaps : register(t25);\nSamplerComparisonState sunsmp : register(s5);\n") + kPsSun;
     // t24: past the traced scene's textures (from 8)
     if (k.self == 3) s += std::string("TexLamps lamps : register(t24);\nSamplerComparisonState selfsmp : register(s4);\n") + kPsSelfLamps;
     else if (k.self) s += std::string("Texture2D<float> selfmap : register(t24);\nSamplerComparisonState selfsmp : register(s4);\n") + kPsSelfShadow;
@@ -1273,6 +1309,10 @@ std::string PixelHlsl(const PixelKey& k) {
     if (k.self == 3) body += "float selflit = selflamps(lamps_maps, lamps_rows, selfsmp, i.pos.xy, i.wlin);\n";
     else if (k.self) body += "float selflit = selfshadow(selfmap, selfsmp, i.pos.xy, i.wlin);\n";
     if (k.self >= 2) body += "v0.rgb *= selflit;\n";
+    if (k.sun) {  // darkened only where a new caster takes the sun and no held one does
+        body += "float2 sunlit = sunterms(sunmaps_maps, sunsmp, i.pos.xy, i.wlin);\n";
+        body += "v0.rgb *= lerp(float3(1, 1, 1), sunk.rgb, sunk.a * (1 - sunlit.y) * sunlit.x);\n";
+    }
     if (k.programmable) {
         // each stage's value as the console gives it before a later stage reads it (texbem, texm3x* ...)
         for (int i = 0; i < 4; i++) {
@@ -1361,6 +1401,12 @@ std::string PixelHlsl(const PixelKey& k) {
         body += "if (aoc.w == 7) outc.rgb = i.d0.aaa;\n";  // 7: the vertex alpha, which can blend the layers
     }
     if (k.self) body += "if (selfs.z != 0) outc = float4(selflit, selflit, selflit, 1);\n";
+    if (k.sun)  // blue where the new casters add shade, red where a held one shades
+        body += "if (suns.x == 1) outc.rgb = lerp(lerp(float3(1, 1, 1), float3(0.1, 0.2, 1), (1 - sunlit.y) * sunlit.x), float3(1, 0.2, 0.1), 1 - sunlit.x);\n";
+    if (k.sun)  // the new casters' layer alone: blue wherever they take the sun, whatever the held ones do
+        body += "if (suns.x == 3) outc.rgb = lerp(float3(0.1, 0.2, 1), float3(1, 1, 1), sunlit.y);\n";
+    if (k.sun)  // the pixel's place: green and blue 1 m stripes along x and z, red its height from 4 to 20 m
+        body += "if (suns.x == 2) { float3 at = sunplace(i.pos.xy, i.wlin); outc.rgb = float3(saturate((at.y - 4) / 16), step(frac(at.x), 0.5), step(frac(at.z), 0.5)); }\n";
     for (int i = 0; i < 4; i++)  // XBE_TRACE_DEBUG: the trace's own picture, whatever the combiners make of it
         if (k.tex[i].flags & kTexTraced) body += F("if (trace[3].w != 0) outc = float4(t%d.rgb, 1);\n", i);
     body += (k.coverage ? F("cov = alphacover(outc.a, %u);\n", k.coverage) : std::string("alphatest(outc.a);\n")) + Hooks().Output() + "return outc;\n}\n";

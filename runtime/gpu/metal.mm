@@ -36,6 +36,7 @@
 #include "app/perf.h"
 #include "gpu/msl.h"
 #include "gpu/shaders.h"
+#include "gpu/sun_shadow.h"
 #include "gpu/texture.h"
 #include "gpu/vertex.h"
 #include "kernel/kernel.h"
@@ -680,6 +681,7 @@ private:
     // DrawAdjust::self_map: the target the guest depth texture names, or nil
     id<MTLTexture> SelfMapTexture(uint32_t header);
     id<MTLSamplerState> self_sampler_;
+    id<MTLSamplerState> sun_sampler_ = nil;
     void DrawGeometry(const Assembled& a, const Pipeline& p);
     // visibility tests
     float SamplesPerPixel() const;
@@ -3043,6 +3045,7 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
             return;
         }
         if (baked) pk.ao = 1;
+        if (adjust.sun_receive && !draw_2d_ && !s.simple[kMBlendEnable >> 2] && sun::Ready()) pk.sun = 1;
         // DrawAdjust::self_map: where the title's own pixel shader compares a depth map at stage 1 (PS_TEXTUREMODES 2 for a
         // depth texture) the self shadow takes its place, else it shades v0
         if (self_map && pk.programmable && !draw_2d_) pk.self = pk.tex[1].shadow && ((pk.tex_modes >> 5) & 0x1F) == 2 ? 1 : 2;
@@ -3274,6 +3277,20 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
             c.selfs[0] = pk.self == 3 ? 0.0f : 1.0f / adjust.self_size, c.selfs[1] = 65535.0f, c.selfs[2] = adjust.self_debug;
             c.selfs[3] = float(lamps);
         }
+        if (pk.sun) {
+            const Target* tb = bound_rt_ ? bound_rt_ : bound_ds_;
+            const float px = float(tb->w) / size.w, py = float(tb->h) / size.h;  // as selfp below
+            for (int r = 0; r < 3; r++) {
+                const float* f = adjust.sun_from + r * 4;
+                c.sunp[r][0] = f[0] / px, c.sunp[r][1] = f[1] / py, c.sunp[r][2] = f[2], c.sunp[r][3] = f[3];
+            }
+            float texel = 0, per_metre = 0;
+            sun::Constants(&c.sunm[0][0], c.sund, texel, per_metre);
+            c.sund[3] = texel;
+            for (int i = 0; i < 3; i++) c.sunk[i] = sun::g_shade[i].load(std::memory_order_relaxed);
+            c.sunk[3] = std::clamp(sun::g_strength.load(std::memory_order_relaxed), 0.0f, 1.0f);
+            c.suns[0] = float(sun::g_debug.load(std::memory_order_relaxed)), c.suns[1] = per_metre;
+        }
         lap.Mark(perf::kStEncoderState);
         UploadConstants(s, sh, k, stages, size, c);
         lap.Mark(perf::kStConstants);
@@ -3284,6 +3301,16 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         if (baked) {
             [enc_ setFragmentBuffer:ao::Triangles() offset:0 atIndex:3];
             [enc_ setFragmentBuffer:ao::Values() offset:0 atIndex:4];
+        }
+        if (pk.sun) {
+            if (!sun_sampler_) {
+                MTLSamplerDescriptor* sd = [MTLSamplerDescriptor new];
+                sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+                sd.compareFunction = MTLCompareFunctionLessEqual;
+                sun_sampler_ = [dev_ newSamplerStateWithDescriptor:sd];
+            }
+            [enc_ setFragmentTexture:sun::Maps() atIndex:25];
+            [enc_ setFragmentSamplerState:sun_sampler_ atIndex:5];
         }
         if (pk.self == 3) {
             for (uint32_t i = 0; i < kSelfLamps; i++) [enc_ setFragmentTexture:i < lamps ? lamp_maps[i] : dummy_depth_ atIndex:24 + i];
@@ -3549,6 +3576,7 @@ void MetalBackend::Present(const Surface& front) {
         cost_.drawable_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait_start).count();
         id<MTLTexture> frame = t ? t->res : nil;
         EndEncoder();
+        sun::Render(dev_, Cb());  // the next frame's draws read it
         // XBE_DUMP_CUBES=frame (testing): that frame's square 128 and 256 targets (reflection cube faces) as screenshots
         static const uint64_t dump_cubes = std::getenv("XBE_DUMP_CUBES") ? std::strtoull(std::getenv("XBE_DUMP_CUBES"), nullptr, 10) : 0;
         if (dump_cubes && presents_ == dump_cubes) {

@@ -342,6 +342,13 @@ std::string PixelMsl(const std::string& hlsl) {
             pass += ", " + n + "_prim, " + n + "_bary, " + n + "_tri, " + n + "_val";
             continue;
         }
+        if (g.type == "TexSun") {  // PixelKey::sun: the sun's maps, one slice a layer (gpu/sun_shadow.h)
+            const std::string n = g.name, maps = "depth2d_array<float> " + n + "_maps";
+            extra += (extra.empty() ? "" : ", ") + maps;
+            handles += ", " + maps + " [[texture(" + std::to_string(g.slot) + ")]]";
+            pass += ", " + n + "_maps";
+            continue;
+        }
         if (g.type == "TexLamps") {  // PixelKey::self 3: the lights' maps (from its slot) and their rows
             const std::string n = g.name;
             const std::string maps = "array<depth2d<float>, 16> " + n + "_maps", rows = "const device float4* " + n + "_rows";
