@@ -2930,7 +2930,8 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
             adjust.trace_self = carried_->trace_self;
         }
         if (g_draw_filtered && carried_) adjust.raster_w = carried_->raster_w;  // and its depth from the vertices
-        if (g_draw_filtered && carried_ && carried_->self_map) {  // drawn again with another stage 3: still shadowed
+        if (g_draw_filtered && carried_ && (carried_->self_map || carried_->self_lamps)) {  // drawn again with another stage 3: still shadowed
+            adjust.self_lamps = carried_->self_lamps, adjust.self_lamp_count = carried_->self_lamp_count;
             adjust.self_map = carried_->self_map, adjust.self_size = carried_->self_size, adjust.self_debug = carried_->self_debug;
             std::memcpy(adjust.self_from, carried_->self_from, sizeof(adjust.self_from));
             std::memcpy(adjust.self_matrix, carried_->self_matrix, sizeof(adjust.self_matrix));
@@ -2977,6 +2978,19 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         lap.Mark(perf::kStShaders);
         for (int i = 0; i < 4; i++) stages.tex[i] = BindTexture(s, i, stages);
         id<MTLTexture> self_map = adjust.self_map && adjust.self_size > 0 ? SelfMapTexture(adjust.self_map) : nil;
+        // DrawAdjust::self_lamps: their maps and rows, those whose maps are there
+        id<MTLTexture> lamp_maps[kSelfLamps] = {};
+        float lamp_rows[kSelfLamps][20] = {};
+        uint32_t lamps = 0;
+        for (uint32_t i = 0; adjust.self_lamps && i < std::min(adjust.self_lamp_count, kSelfLamps); i++) {
+            const SelfLamp& l = adjust.self_lamps[i];
+            id<MTLTexture> t = SelfMapTexture(l.map);
+            if (!t) continue;
+            lamp_maps[lamps] = t;
+            std::memcpy(lamp_rows[lamps], l.matrix, sizeof(l.matrix));
+            lamp_rows[lamps][16] = l.weight, lamp_rows[lamps][17] = l.inv_size;
+            lamps++;
+        }
         lap.Mark(perf::kStTextures);
         if (!BindTargets(s)) return;
         lap.Mark(perf::kStTargets);
@@ -2989,6 +3003,7 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         // DrawAdjust::self_map: where the title's own pixel shader compares a depth map at stage 1 (PS_TEXTUREMODES 2 for a
         // depth texture) the self shadow takes its place, else it shades v0
         if (self_map && pk.programmable && !draw_2d_) pk.self = pk.tex[1].shadow && ((pk.tex_modes >> 5) & 0x1F) == 2 ? 1 : 2;
+        if (lamps && pk.programmable && !draw_2d_) pk.self = 3;
         bool traced = adjust.trace_reflect && trace_live_ >= 0 && pk.programmable && pk.tex[3].kind == kTexCube && !pk.tex[3].shadow;
         // the draw's car against the other objects' boxes grown by the ray's reach: none near, the draw is not traced;
         // up to four, the rays test those alone (DrawConstants::tbox); more, every box. XBE_TRACE_DRAWCULL=0 (testing) off
@@ -3214,7 +3229,8 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
             }
             std::memcpy(c.selfm, adjust.self_matrix, sizeof(c.selfm));
             std::memcpy(c.selfk, adjust.self_tune, sizeof(c.selfk));
-            c.selfs[0] = 1.0f / adjust.self_size, c.selfs[1] = 65535.0f, c.selfs[2] = adjust.self_debug;
+            c.selfs[0] = pk.self == 3 ? 0.0f : 1.0f / adjust.self_size, c.selfs[1] = 65535.0f, c.selfs[2] = adjust.self_debug;
+            c.selfs[3] = float(lamps);
         }
         lap.Mark(perf::kStEncoderState);
         UploadConstants(s, sh, k, stages, size, c);
@@ -3223,7 +3239,11 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
             [enc_ setFragmentBuffer:ao::Triangles() offset:0 atIndex:3];
             [enc_ setFragmentBuffer:ao::Values() offset:0 atIndex:4];
         }
-        if (pk.self) {
+        if (pk.self == 3) {
+            for (uint32_t i = 0; i < kSelfLamps; i++) [enc_ setFragmentTexture:i < lamps ? lamp_maps[i] : dummy_depth_ atIndex:24 + i];
+            [enc_ setFragmentBytes:lamp_rows length:lamps * sizeof(lamp_rows[0]) atIndex:5];
+            [enc_ setFragmentSamplerState:self_sampler_ atIndex:4];
+        } else if (pk.self) {
             [enc_ setFragmentTexture:self_map atIndex:24];
             [enc_ setFragmentSamplerState:self_sampler_ atIndex:4];
         }

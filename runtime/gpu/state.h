@@ -292,6 +292,15 @@ inline const State* PointSpriteStages(const State& s, uint32_t prim) {
 
 // what a title's code may change about one draw: g_draw_filter, set before the first frame, sees each draw's state
 // (on the render thread when there is one) and may drop its depth test or the draw
+// DrawAdjust::self_lamps: one light's depth map of the draw's own object. matrix, inv_size and map as self_matrix,
+// 1 / self_size and self_map; weight, the share of the colour its shadow takes
+constexpr uint32_t kSelfLamps = 16;
+struct SelfLamp {
+    float matrix[16] = {};
+    float weight = 0, inv_size = 0;
+    uint32_t map = 0;
+};
+
 struct DrawAdjust {
     bool depth_test = true;
     bool skip = false;
@@ -333,6 +342,11 @@ struct DrawAdjust {
     // map texels; [3] how much of the light the shadow takes (0 to 1). self_debug 1: the shadow alone as the colour
     uint32_t self_map = 0;
     float self_from[12] = {}, self_matrix[16] = {}, self_tune[4] = {}, self_size = 0, self_debug = 0;
+    // self_lamps: in place of self_map, up to kSelfLamps lights' maps (self_lamp_count of them, kept by the caller until the
+    // frame is drawn): v0 times 1 less each one's weight where it is shadowed. self_from and self_tune as above, [3] on
+    // the weights
+    const SelfLamp* self_lamps = nullptr;
+    uint32_t self_lamp_count = 0;
     // lights: a vertex program's draw lit by up to 4 more point or spot lights, added to its diffuse colour (oD0) before
     // it is clamped. Each light is 4 constants from hardware register lights_reg on: place (xyz, w its reach), colour
     // (rgb, w the fade: full to reach - fade, 0 at reach), way (xyz, the spot's middle; 0 for a point light) and the

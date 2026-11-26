@@ -60,7 +60,7 @@ struct PixelKey {
     uint32_t coverage = 0;   // Settings::alpha_coverage: the target's samples, an alpha test becomes partial coverage
     uint32_t trace_gate = 0; // kTexTraced's gate draw (MetalBackend): no ray, the pixel discarded unless its ray meets a box
     uint32_t ao = 0;         // baked occlusion (gpu/baked_ao.h, Metal): the colour before fog times it, by DrawConstants::aoc
-    uint32_t self = 0;       // DrawAdjust::self_map (Metal): 1 in place of stage 1's depth comparison, 2 v0's colour times it
+    uint32_t self = 0;       // DrawAdjust::self_map (Metal): 1 in place of stage 1's depth comparison, 2 v0's colour times it; 3 self_lamps
     bool operator==(const PixelKey& o) const;
 };
 

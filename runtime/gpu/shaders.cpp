@@ -600,6 +600,50 @@ float selfshadow(Texture2D<float> t, SamplerComparisonState s, float2 px, float 
 }
 )";
 
+// PixelKey::self 3 (Metal's own text): the same for several lights, selfs.w of them, each five float4 in rows: its
+// matrix, then its weight and 1 / its map's size. Four comparisons a light, as their shadows are soft ones laid over each
+// other; what is left is 1 less every shadowed light's weight
+const char* kPsSelfLamps = R"(
+float selflamps(array<depth2d<float>, 16> maps, const device float4* rows, sampler s, float2 px, float w) {
+    float3 u = float3(px * w, w);
+    float3 p = float3(dot(selfp[0].xyz, u) + selfp[0].w, dot(selfp[1].xyz, u) + selfp[1].w, dot(selfp[2].xyz, u) + selfp[2].w);
+    float3 n = cross(ddx(p), ddy(p));
+    float len = length(n);
+    if (len > 0) n /= len;
+    if (dot(n, p) > 0) n = -n;
+    float dark = 0;
+    int count = min(int(selfs.w), 16);
+    for (int i = 0; i < count; i++) {
+        const device float4* m = rows + i * 5;
+        float4 p1 = float4(p, 1);
+        float4 h = float4(dot(m[0], p1), dot(m[1], p1), dot(m[2], p1), dot(m[3], p1));
+        if (!(abs(h.w) > 1e-6)) continue;
+        float3 q = h.xyz / h.w;
+        float3 gu = (m[0].xyz - q.x * m[3].xyz) / h.w;
+        float3 gv = (m[1].xyz - q.y * m[3].xyz) / h.w;
+        float3 gd = (m[2].xyz - q.z * m[3].xyz) / h.w;
+        float3 light = cross(gu, gv);
+        float lightlen = length(light), texels = max(length(gu), length(gv));
+        if (!(lightlen > 0) || !(texels > 1e-6)) continue;
+        light /= lightlen;
+        if (dot(gd, light) > 0) light = -light;
+        float texel = 1 / texels;
+        float3 moved = p + n * (texel * selfk.x * (1.5 - saturate(dot(n, light)))) + light * (texel * selfk.y);
+        p1 = float4(moved, 1);
+        h = float4(dot(m[0], p1), dot(m[1], p1), dot(m[2], p1), dot(m[3], p1));
+        q = h.xyz / h.w;
+        float inv = m[4].y;
+        float2 uv = q.xy * inv;
+        if (uv.x < 0 || uv.y < 0 || uv.x > 1 || uv.y > 1) continue;
+        float z = saturate(q.z / selfs.y), spacing = selfk.z * inv, lit = 0;
+        for (int k = 0; k < 4; k++)
+            lit += maps[i].sample_compare(s, uv + float2(float(k & 1) - 0.5, float(k >> 1) - 0.5) * (2 * spacing), z, level(0));
+        dark += m[4].x * (1 - lit / 4);
+    }
+    return saturate(1 - selfk.w * dark);
+}
+)";
+
 // kTexTraced, written for Metal (gpu/msl.cpp passes the scene in): the reflection ray from the pixel's place in the scene,
 // what it hits shaded as that car draws it (its texture, its lit colour and the cube reflected there; faded out toward
 // the longest ray) over the cube
@@ -1204,7 +1248,8 @@ std::string PixelHlsl(const PixelKey& k) {
         }
     if (k.ao) s += std::string("TexAo bakedao : register(t9);\n") + kPsBakedAo;
     // t24: past the traced scene's textures (from 8)
-    if (k.self) s += std::string("Texture2D<float> selfmap : register(t24);\nSamplerComparisonState selfsmp : register(s4);\n") + kPsSelfShadow;
+    if (k.self == 3) s += std::string("TexLamps lamps : register(t24);\nSamplerComparisonState selfsmp : register(s4);\n") + kPsSelfLamps;
+    else if (k.self) s += std::string("Texture2D<float> selfmap : register(t24);\nSamplerComparisonState selfsmp : register(s4);\n") + kPsSelfShadow;
     if (k.wbuf) {
         // the NV2A's Z_PERSPECTIVE: the pixel's w, the polygon offset in its units and its slope, stored whole (xemu
         // interpolates w linearly on the screen, which puts long triangles reaching the camera in front of everything)
@@ -1224,8 +1269,9 @@ std::string PixelHlsl(const PixelKey& k) {
     std::string body;
     if (k.ao) body += "float aov = bakedao_at(bakedao_prim, bakedao_bary, bakedao_tri, bakedao_val);\n";
     // first, while every pixel of a quad is still there for its derivatives
-    if (k.self) body += "float selflit = selfshadow(selfmap, selfsmp, i.pos.xy, i.wlin);\n";
-    if (k.self == 2) body += "v0.rgb *= selflit;\n";
+    if (k.self == 3) body += "float selflit = selflamps(lamps_maps, lamps_rows, selfsmp, i.pos.xy, i.wlin);\n";
+    else if (k.self) body += "float selflit = selfshadow(selfmap, selfsmp, i.pos.xy, i.wlin);\n";
+    if (k.self >= 2) body += "v0.rgb *= selflit;\n";
     if (k.programmable) {
         // each stage's value as the console gives it before a later stage reads it (texbem, texm3x* ...)
         for (int i = 0; i < 4; i++) {

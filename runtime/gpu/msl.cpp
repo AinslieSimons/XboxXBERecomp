@@ -342,6 +342,14 @@ std::string PixelMsl(const std::string& hlsl) {
             pass += ", " + n + "_prim, " + n + "_bary, " + n + "_tri, " + n + "_val";
             continue;
         }
+        if (g.type == "TexLamps") {  // PixelKey::self 3: the lights' maps (from its slot) and their rows
+            const std::string n = g.name;
+            const std::string maps = "array<depth2d<float>, 16> " + n + "_maps", rows = "const device float4* " + n + "_rows";
+            extra += (extra.empty() ? "" : ", ") + maps + ", " + rows;
+            handles += ", " + maps + " [[texture(" + std::to_string(g.slot) + ")]], " + rows + " [[buffer(5)]]";
+            pass += ", " + n + "_maps, " + n + "_rows";
+            continue;
+        }
         const bool smp = g.type == "sampler";
         extra += (extra.empty() ? "" : ", ") + g.type + " " + g.name;
         handles += ", " + HandleType(g.type) + " " + g.name + (smp ? " [[sampler(" : " [[texture(") + std::to_string(g.slot) + ")]]";
