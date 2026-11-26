@@ -1290,6 +1290,9 @@ std::string PixelHlsl(const PixelKey& k) {
             bool fetch = m && m != 4 && m != 5 && m != 0xA && m != 0x11;
             if (fetch && ((k.alphakill >> i) & 1)) body += F("if (t%d.a == 0) discard;\n", i);
         }
+        if (k.ao)  // each stage as fetched, before a combiner can write over it, for the debug views; magenta: no texture
+            for (int i = 0; i < 4; i++)
+                body += ((k.tex_modes >> (i * 5)) & 0x1F) ? F("float3 aotex%d = t%d.rgb;\n", i, i) : F("float3 aotex%d = float3(1, 0, 1);\n", i);
         uint32_t mode0 = k.tex_modes & 0x1F;
         body += F("float4 r0 = float4(0, 0, 0, %s), r1 = 0;\n", mode0 ? "t0.a" : "1");
         Ps ps{k};
@@ -1353,6 +1356,10 @@ std::string PixelHlsl(const PixelKey& k) {
     }
     if (k.ao) body += "if (aoc.w == 1) outc = float4(aov, aov, aov, 1);\n";  // ao::g_view 1: the occlusion alone
     if (k.ao) body += "if (aoc.w == 2) outc = float4(aovertex, 1);\n";    // 2: the vertex colour alone
+    if (k.ao && k.programmable) {
+        for (int i = 0; i < 4; i++) body += F("if (aoc.w == %d) outc.rgb = aotex%d;\n", 3 + i, i);  // 3 to 6: a texture stage alone
+        body += "if (aoc.w == 7) outc.rgb = i.d0.aaa;\n";  // 7: the vertex alpha, which can blend the layers
+    }
     if (k.self) body += "if (selfs.z != 0) outc = float4(selflit, selflit, selflit, 1);\n";
     for (int i = 0; i < 4; i++)  // XBE_TRACE_DEBUG: the trace's own picture, whatever the combiners make of it
         if (k.tex[i].flags & kTexTraced) body += F("if (trace[3].w != 0) outc = float4(t%d.rgb, 1);\n", i);

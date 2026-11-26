@@ -2813,6 +2813,26 @@ id<MTLSamplerState> MetalBackend::Sampler(const D3D12_SAMPLER_DESC& sd) {
     return samplers_[h] = [dev_ newSamplerStateWithDescriptor:m];
 }
 
+static void LogRecipe(const State& s, const PixelKey& k, const DrawTextures& stages, const DrawConstants& c) {
+    uint64_t h = Hash(&k.count, sizeof k.count);
+    h = Hash(k.rgb_in, sizeof k.rgb_in, h), h = Hash(k.rgb_out, sizeof k.rgb_out, h);
+    h = Hash(k.a_in, sizeof k.a_in, h), h = Hash(k.a_out, sizeof k.a_out, h);
+    h = Hash(&k.tex_modes, sizeof k.tex_modes, h), h = Hash(&k.final_abcd, sizeof k.final_abcd, h), h = Hash(&k.final_efg, sizeof k.final_efg, h);
+    static std::unordered_set<uint64_t> told;
+    if (told.size() >= 64 || !told.insert(h).second) return;
+    const uint32_t n = std::min<uint32_t>(k.count & 0xFF, 8);
+    LOGR("ao recipe %016llX: program %016llX, texture modes %05X, %u stages, final %08X %08X", (unsigned long long)h,
+         (unsigned long long)(s.vs ? s.vs->hash : 0), k.tex_modes, n, k.final_abcd, k.final_efg);
+    for (int i = 0; i < 4; i++)
+        if (stages.tex[i] && ((k.tex_modes >> (i * 5)) & 0x1F))
+            LOGR("ao recipe %016llX:  t%d %ux%u format %u", (unsigned long long)h, i, unsigned(stages.tex[i].width), unsigned(stages.tex[i].height),
+                 unsigned(stages.tex[i].pixelFormat));
+    for (uint32_t i = 0; i < n; i++)
+        LOGR("ao recipe %016llX:  stage %u rgb %08X>%08X a %08X>%08X c0 %.3f %.3f %.3f %.3f c1 %.3f %.3f %.3f %.3f", (unsigned long long)h, i,
+             k.rgb_in[i], k.rgb_out[i], k.a_in[i], k.a_out[i], c.pc[i * 2][0], c.pc[i * 2][1], c.pc[i * 2][2], c.pc[i * 2][3], c.pc[i * 2 + 1][0],
+             c.pc[i * 2 + 1][1], c.pc[i * 2 + 1][2], c.pc[i * 2 + 1][3]);
+}
+
 void MetalBackend::UploadConstants(const State& s, const DrawShaders& sh, const PsoKey& k, const DrawTextures& stages, GuestExtent size, DrawConstants& c) {
     FillSurfaceConstants(s, size, c);
     if (k.topo == uint32_t(Topology::Points)) {
@@ -3006,6 +3026,22 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         (void)view_set;
         const uint32_t ao_view = ao::g_view.load(std::memory_order_relaxed);
         const bool baked = ao::g_draw && (ao_strength > 0 || ao_view) && !draw_2d_ && ao::Triangles();
+        // ao::g_view 8 (testing): the blended 3D draws that test depth left out, to see what lies over the opaque world
+        bool hide = ao_view == 8 && s.simple[kMBlendEnable >> 2] && !draw_2d_ && DepthTested(s);
+        const uint64_t program = hide && s.vs ? s.vs->hash : 0;
+        if (hide && ao::g_hide[0].load(std::memory_order_relaxed)) {
+            hide = false;
+            for (const auto& h : ao::g_hide) hide = hide || (program && h.load(std::memory_order_relaxed) == program);
+        }
+        if (hide) {
+            static std::unordered_set<uint64_t> told;
+            if (told.size() < 128 && told.insert(program ^ uint64_t(pk.tex_modes) << 40 ^ uint64_t(pk.final_abcd)).second)
+                LOGR("ao view 8: left out a blended draw: program %016llX, handle %08X, texture modes %05X, t0 %ux%u, input %d, blend %X %X, z write %u",
+                     (unsigned long long)program, s.vs_handle, pk.tex_modes, stages.tex[0] ? unsigned(stages.tex[0].width) : 0u,
+                     stages.tex[0] ? unsigned(stages.tex[0].height) : 0u, int(s.input_active), s.simple[kMSrcBlend >> 2], s.simple[kMDestBlend >> 2],
+                     s.simple[kMZWriteEnable >> 2]);
+            return;
+        }
         if (baked) pk.ao = 1;
         // DrawAdjust::self_map: where the title's own pixel shader compares a depth map at stage 1 (PS_TEXTUREMODES 2 for a
         // depth texture) the self shadow takes its place, else it shades v0
@@ -3241,6 +3277,10 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         lap.Mark(perf::kStEncoderState);
         UploadConstants(s, sh, k, stages, size, c);
         lap.Mark(perf::kStConstants);
+        // XBE_AO_PS_LOG=1 (testing): each pixel recipe seen on a baked draw while a debug view is on, once, with the first
+        // draw's constants: how its textures and vertex colour make the colour
+        static const bool recipe_log = std::getenv("XBE_AO_PS_LOG") != nullptr;
+        if (recipe_log && baked && ao_view && pk.programmable) LogRecipe(s, pk, stages, c);
         if (baked) {
             [enc_ setFragmentBuffer:ao::Triangles() offset:0 atIndex:3];
             [enc_ setFragmentBuffer:ao::Values() offset:0 atIndex:4];

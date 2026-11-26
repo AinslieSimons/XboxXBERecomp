@@ -24,6 +24,8 @@ inline std::atomic<float> g_strength{0.0f};  // 0 off, 1 the occlusion as baked
 // a debug view of the eligible draws, in place of their colour: 0 none, 1 the occlusion alone, 2 their vertex colour
 // alone (a title's baked light). XBE_AO_DEBUG sets the start
 inline std::atomic<uint32_t> g_view{0};
+// g_view 8 leaves out blended 3D draws: all of them, or with any set only those of these vertex programs (microcode hashes)
+inline std::atomic<uint64_t> g_hide[8]{};
 // the draw being executed: its entry from Lookup (0 none), set by the render thread around the backend's Draw
 inline uint32_t g_draw = 0;
 
