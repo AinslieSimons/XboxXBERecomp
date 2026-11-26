@@ -1268,6 +1268,7 @@ std::string PixelHlsl(const PixelKey& k) {
     s += "    float4 fogin = float4(fogcolor.rgb, saturate(i.fogamt));\n";
     std::string body;
     if (k.ao) body += "float aov = bakedao_at(bakedao_prim, bakedao_bary, bakedao_tri, bakedao_val);\n";
+    if (k.ao) body += "float3 aovertex = v0.rgb;\n";  // as the vertex program gave it, for its debug view
     // first, while every pixel of a quad is still there for its derivatives
     if (k.self == 3) body += "float selflit = selflamps(lamps_maps, lamps_rows, selfsmp, i.pos.xy, i.wlin);\n";
     else if (k.self) body += "float selflit = selfshadow(selfmap, selfsmp, i.pos.xy, i.wlin);\n";
@@ -1350,7 +1351,8 @@ std::string PixelHlsl(const PixelKey& k) {
         body += "if (misc.w != 0) cur.rgb = saturate(cur.rgb + v1.rgb);\n";
         body += "float4 outc = float4(lerp(fogin.rgb, cur.rgb, fogin.a), cur.a);\n";
     }
-    if (k.ao) body += "if (aoc.w == 1) outc = float4(aov, aov, aov, 1);\n";  // XBE_AO_DEBUG=1: the occlusion alone
+    if (k.ao) body += "if (aoc.w == 1) outc = float4(aov, aov, aov, 1);\n";  // ao::g_view 1: the occlusion alone
+    if (k.ao) body += "if (aoc.w == 2) outc = float4(aovertex, 1);\n";    // 2: the vertex colour alone
     if (k.self) body += "if (selfs.z != 0) outc = float4(selflit, selflit, selflit, 1);\n";
     for (int i = 0; i < 4; i++)  // XBE_TRACE_DEBUG: the trace's own picture, whatever the combiners make of it
         if (k.tex[i].flags & kTexTraced) body += F("if (trace[3].w != 0) outc = float4(t%d.rgb, 1);\n", i);

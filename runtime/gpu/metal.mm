@@ -2998,7 +2998,14 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         pk.quad = sh.quad;
         // baked occlusion for a draw of the static world (gpu/baked_ao.h)
         const float ao_strength = ao::g_strength.load(std::memory_order_relaxed);
-        const bool baked = ao::g_draw && ao_strength > 0 && !draw_2d_ && ao::Triangles();
+        // XBE_AO_DEBUG=1 the occlusion alone, 2 the vertex colour alone, until a title sets ao::g_view itself
+        static const bool view_set = [] {
+            if (const char* e = std::getenv("XBE_AO_DEBUG"); e && *e) ao::g_view = uint32_t(std::atoi(e));
+            return true;
+        }();
+        (void)view_set;
+        const uint32_t ao_view = ao::g_view.load(std::memory_order_relaxed);
+        const bool baked = ao::g_draw && (ao_strength > 0 || ao_view) && !draw_2d_ && ao::Triangles();
         if (baked) pk.ao = 1;
         // DrawAdjust::self_map: where the title's own pixel shader compares a depth map at stage 1 (PS_TEXTUREMODES 2 for a
         // depth texture) the self shadow takes its place, else it shades v0
@@ -3191,8 +3198,7 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
             // a strip drawn as one: Apple GPUs give its odd triangles' barycentrics in the order the bake's list
             // (gpu/vertex.cpp ListIndices) has them; XBE_AO_FLIP=1 swaps the first two (diagonal seams on walls when wrong)
             static const bool flip = std::getenv("XBE_AO_FLIP") && *std::getenv("XBE_AO_FLIP") == '1';
-            static const float debug = std::getenv("XBE_AO_DEBUG") && *std::getenv("XBE_AO_DEBUG") == '1' ? 1.0f : 0.0f;
-            c.aoc[0] = float(ao::g_draw - 1), c.aoc[1] = std::min(ao_strength, 1.0f), c.aoc[2] = a.strip && flip ? 1.0f : 0.0f, c.aoc[3] = debug;
+            c.aoc[0] = float(ao::g_draw - 1), c.aoc[1] = std::min(ao_strength, 1.0f), c.aoc[2] = a.strip && flip ? 1.0f : 0.0f, c.aoc[3] = float(ao_view);
         }
         if (traced) {
             // the filter's place in the scene from console pixels, here from the target's own (as the scissor below scales)

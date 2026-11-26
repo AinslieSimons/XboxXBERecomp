@@ -21,6 +21,9 @@ namespace ao {
 inline bool (*g_eligible)(const State&) = nullptr;
 inline std::atomic<uint32_t> g_scene{0};     // the scene being drawn, 0 none
 inline std::atomic<float> g_strength{0.0f};  // 0 off, 1 the occlusion as baked
+// a debug view of the eligible draws, in place of their colour: 0 none, 1 the occlusion alone, 2 their vertex colour
+// alone (a title's baked light). XBE_AO_DEBUG sets the start
+inline std::atomic<uint32_t> g_view{0};
 // the draw being executed: its entry from Lookup (0 none), set by the render thread around the backend's Draw
 inline uint32_t g_draw = 0;
 

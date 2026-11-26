@@ -224,6 +224,7 @@ public:
             perf::Add(perf::kNStatesSent);
             perf::NoteCore(1);
         }
+        if (g_draw_census) g_draw_census(s, prim, start, count, indices);
         // read before the draw is queued: its indices' own address names it, the queue's copy does not
 #ifdef __APPLE__
         const uint32_t ao = ao::Lookup(s, prim, start, count, indices);

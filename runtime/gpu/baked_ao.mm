@@ -452,7 +452,7 @@ id<MTLBuffer> Triangles() { return S().tri; }
 id<MTLBuffer> Values() { return S().val; }
 
 uint32_t Lookup(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
-    if (g_strength.load(std::memory_order_relaxed) <= 0 || !g_eligible || prim < 5 || prim > 10 || !s.streams[0].vb || !(s.vs_handle & 1) ||
+    if ((g_strength.load(std::memory_order_relaxed) <= 0 && !g_view.load(std::memory_order_relaxed)) || !g_eligible || prim < 5 || prim > 10 || !s.streams[0].vb || !(s.vs_handle & 1) ||
         s.input_active || !g_eligible(s))
         return 0;
     const uint32_t scene = g_scene.load(std::memory_order_relaxed);

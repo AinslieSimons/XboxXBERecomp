@@ -66,6 +66,11 @@ bool Assemble(const State& s, uint32_t prim, uint32_t start, uint32_t count, con
 
 // the draw's triangles as input register reg holds them, three x y z each, added to out (a draw of points or lines adds
 // none); false when there are none or the vertices are outside the guest's memory
-bool DrawTriangles(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices, int reg, std::vector<float>& out);
+bool DrawTriangles(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices, int reg, std::vector<float>& out,
+                   bool with_input = false);
+
+// a title's look at every draw on the thread that issues it, before the draw is queued (testing tools: an export of the
+// scene's geometry); null none. Render thread only (XBE_RENDER_THREAD=0 draws are not seen)
+inline void (*g_draw_census)(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) = nullptr;
 
 }  // namespace gpu

@@ -612,11 +612,23 @@ void FvfInputs(uint32_t fvf, VertexShader& vs) {
     vs.stream_stride[0] = off;
 }
 
-bool DrawTriangles(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* ip, int reg, std::vector<float>& out) {
+bool DrawTriangles(const State& state, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* ip, int reg, std::vector<float>& out,
+                   bool with_input) {
     using namespace kernel;
-    if (prim < 5 || prim > 10 || !count || s.input_active || reg < 0 || reg > 15) return false;
+    if (prim < 5 || prim > 10 || !count || (state.input_active && !with_input) || reg < 0 || reg > 15) return false;
+    // SetVertexShaderInput: its layout and streams in place of the shader's declaration's, as Assemble does
+    static thread_local State input_state;
+    VertexShader input_layout;
+    if (state.input_active) {
+        input_state.streams = state.input_streams;
+        input_state.base_vertex = state.base_vertex;
+        input_state.vs = state.vs;
+        input_state.vs_handle = state.vs_handle;
+        input_layout.inputs = state.input_layout;
+    }
+    const State& s = state.input_active ? input_state : state;
     VertexShader fvf_layout;
-    const VertexShader* layout = PickLayout(s, fvf_layout);
+    const VertexShader* layout = state.input_active ? &input_layout : PickLayout(s, fvf_layout);
     if (!layout) return false;
     const auto& in = layout->inputs[size_t(reg)];
     if (in.stream < 0 || !in.type || in.type == kTypeNone || !s.streams[size_t(in.stream)].vb) return false;
