@@ -35,7 +35,7 @@ using Clock = std::chrono::steady_clock;
 // (nearly half of Hong Kong's ground cells hold two within 30 cm), which otherwise darken each other a flat grey
 constexpr float kTexel = 0.25f, kRadius = 8.0f, kEps = 0.02f, kLayer = 0.25f, kLayerCos = 0.95f;
 constexpr uint32_t kCap = 16, kRays = 128;
-constexpr uint32_t kFormat = 4;                                      // the file's layout and the bake's method
+constexpr uint32_t kFormat = 5;                                      // the file's layout and the bake's method
 constexpr size_t kTriCapacity = size_t(4) << 20, kValCapacity = size_t(128) << 20;
 constexpr uint64_t kRaysPerBuffer = uint64_t(4) << 20;               // one command buffer's rays: about a millisecond
 constexpr size_t kBatchTriangles = 20000;                            // a bake starts at this many new triangles
@@ -57,7 +57,8 @@ size_t ValuesOf(uint32_t n) { return size_t(n + 1) * (n + 2) / 2; }
 struct Mesh {
     std::vector<float> xyz;  // 9 a triangle, as the draw lists them
     std::vector<uint8_t> grid, values;  // each triangle's n; a value a point, empty until baked
-    float eye[3] = {};        // the camera when first drawn: each triangle is baked on the side facing it
+    float eye[3] = {};        // the viewer when first drawn
+    int32_t facing = 0;       // g_facing's answer: the side baked, else the side facing eye
     uint32_t baked_with = 0;  // the scene's triangles when baked
     uint32_t gpu = 0;         // first triangle in the buffers plus one, 0 not there
 };
@@ -90,11 +91,23 @@ std::filesystem::path FileOf(uint32_t scene) {
     return app::ExeDir() / "metalcache" / "ao" / name;
 }
 
+// XBE_AO_FACING (testing, to compare): "viewer", every triangle baked on the side facing the viewer, g_facing not asked;
+// "origin", the side facing the world's origin, as every bake was until 2026-11-26 (the bake's copy of a mesh left its
+// viewer behind). Else g_facing's side, the viewer's where it has none
+enum FacingMode : uint32_t { kByWinding, kByViewer, kByOrigin };
+FacingMode Facing() {
+    static const FacingMode mode = [] {
+        const char* e = std::getenv("XBE_AO_FACING");
+        return e && !std::strcmp(e, "viewer") ? kByViewer : e && !std::strcmp(e, "origin") ? kByOrigin : kByWinding;
+    }();
+    return mode;
+}
+
 uint64_t Params() {
     const struct {
         float texel, radius, eps, layer, layer_cos;
         uint32_t cap, rays, format;
-    } p{kTexel, kRadius, kEps, kLayer, kLayerCos, kCap, kRays, kFormat};
+    } p{kTexel, kRadius, kEps, kLayer, kLayerCos, kCap, kRays, kFormat + 100u * Facing()};
     return Hash(&p, sizeof p);
 }
 
@@ -123,7 +136,7 @@ std::unordered_map<uint64_t, Mesh> Load(uint32_t scene, size_t& records) {
         if (std::fread(m.xyz.data(), 4, m.xyz.size(), f) != m.xyz.size() || std::fread(m.grid.data(), 1, m.grid.size(), f) != m.grid.size() ||
             std::fread(m.values.data(), 1, m.values.size(), f) != m.values.size())
             break;  // cut off
-        if (std::fread(m.eye, 4, 3, f) != 3) break;
+        if (std::fread(m.eye, 4, 3, f) != 3 || std::fread(&m.facing, 4, 1, f) != 1) break;
         m.baked_with = head[1];
         out[content] = std::move(m);
         records++;
@@ -153,6 +166,7 @@ void Append(uint32_t scene, const std::vector<std::pair<uint64_t, const Mesh*>>&
         std::fwrite(m->grid.data(), 1, m->grid.size(), f);
         std::fwrite(m->values.data(), 1, m->values.size(), f);
         std::fwrite(m->eye, 4, 3, f);
+        std::fwrite(&m->facing, 4, 1, f);
     }
     std::fclose(f);
     if (whole) fs::rename(tmp, path, ec);
@@ -284,7 +298,8 @@ struct Baker {
                 const float e1[3] = {q[3] - q[0], q[4] - q[1], q[5] - q[2]}, e2[3] = {q[6] - q[0], q[7] - q[1], q[8] - q[2]};
                 const float nx = e1[1] * e2[2] - e1[2] * e2[1], ny = e1[2] * e2[0] - e1[0] * e2[2], nz = e1[0] * e2[1] - e1[1] * e2[0];
                 const float to[3] = {m->eye[0] - (q[0] + q[3] + q[6]) / 3, m->eye[1] - (q[1] + q[4] + q[7]) / 3, m->eye[2] - (q[2] + q[5] + q[8]) / 3};
-                const uint32_t side = nx * to[0] + ny * to[1] + nz * to[2] < 0 ? 0x80000000u : 0u;
+                const bool turned = m->facing && Facing() == kByWinding ? m->facing < 0 : nx * to[0] + ny * to[1] + nz * to[2] < 0;
+                const uint32_t side = turned ? 0x80000000u : 0u;
                 back += side != 0, all++;
                 const uint32_t k = GridOf(q);
                 m->grid[i] = uint8_t(k);
@@ -329,7 +344,7 @@ struct Baker {
             for (size_t i = 0; i < count; i++) m->values[i] = uint8_t(std::lround(std::clamp(v[at + i], 0.0f, 1.0f) * 255.0f));
             at += count;
         }
-        LOGR("baked ao: %zu meshes (%.0f%% of triangles seen from behind their winding), %zu points against %u triangles in %.0f ms",
+        LOGR("baked ao: %zu meshes (%.0f%% of triangles baked on the side against their winding), %zu points against %u triangles in %.0f ms",
              batch.size(), all ? 100.0 * double(back) / double(all) : 0.0, pts.size(), tris,
              std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     }
@@ -389,6 +404,8 @@ void Worker() {
             if (it == s.meshes.end()) continue;
             Mesh copy;
             copy.xyz = it->second.xyz;
+            if (Facing() != kByOrigin) std::memcpy(copy.eye, it->second.eye, sizeof copy.eye);  // the side it is baked on goes by these
+            copy.facing = it->second.facing;
             work.emplace_back(content, std::move(copy));
         }
         s.pending.clear();
@@ -446,6 +463,35 @@ struct Draw {
     uint8_t state = 0;  // 0 not read, 1 waiting for its bake, 2 ready, 3 never
 };
 
+// A check of g_facing's answers, said now and then: flat ground faces up, so of the near flat triangles with an answer,
+// the share it turns upward, and the share the old way (the side facing what c126 held) did
+void CheckFacing(const std::vector<float>& xyz, int facing, const float held[3]) {
+    static size_t flat = 0, up_facing = 0, up_viewer = 0, up_origin = 0, all = 0, differ = 0, said = 20000;
+    if (!facing) return;
+    for (size_t t = 0; t + 9 <= xyz.size(); t += 9) {
+        const float* q = &xyz[t];
+        const float a[3] = {q[3] - q[0], q[4] - q[1], q[5] - q[2]}, b[3] = {q[6] - q[0], q[7] - q[1], q[8] - q[2]};
+        const float n[3] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+        const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (!(len > 1e-4f)) continue;
+        const bool viewer_turned = n[0] * (held[0] - q[0]) + n[1] * (held[1] - q[1]) + n[2] * (held[2] - q[2]) < 0;
+        const bool origin_turned = n[0] * q[0] + n[1] * q[1] + n[2] * q[2] > 0;
+        all++, differ += origin_turned != (facing < 0);
+        if (std::fabs(n[1]) < 0.95f * len) continue;
+        flat++;
+        up_facing += (facing < 0 ? -n[1] : n[1]) > 0;
+        up_viewer += (viewer_turned ? -n[1] : n[1]) > 0;
+        up_origin += (origin_turned ? -n[1] : n[1]) > 0;
+    }
+    if (all >= said) {
+        said = all * 2;
+        const double each = flat ? 100.0 / double(flat) : 0.0;
+        LOGR("baked ao: facing: of %zu near flat triangles, upward: by the winding %.1f%%, toward the viewer %.1f%%, toward the world's origin "
+             "(the old bakes) %.1f%%; the winding and the old bakes differ on %.0f%% of %zu triangles",
+             flat, each * double(up_facing), each * double(up_viewer), each * double(up_origin), 100.0 * double(differ) / double(all), all);
+    }
+}
+
 }  // namespace
 
 id<MTLBuffer> Triangles() { return S().tri; }
@@ -493,7 +539,11 @@ uint32_t Lookup(const State& s, uint32_t prim, uint32_t start, uint32_t count, c
         if (d.state != 0) return 0;  // read once: its mesh went with a scene change, and comes back with the draw's next read
         Mesh m;
         m.xyz = xyz;
-        for (int k = 0; k < 3; k++) m.eye[k] = s.vsc[126][size_t(k)];  // the city programs' eye (as the car programs': src/game/car_reflections.cpp)
+        float viewer[3] = {s.vsc[126][0], s.vsc[126][1], s.vsc[126][2]};  // the city programs' eye (as the car programs': src/game/car_reflections.cpp)
+        const float held[3] = {viewer[0], viewer[1], viewer[2]};
+        m.facing = g_facing ? g_facing(s, viewer) : 0;
+        std::memcpy(m.eye, Facing() == kByViewer ? held : viewer, sizeof m.eye);
+        CheckFacing(m.xyz, m.facing, held);
         if (st.pending.empty()) st.oldest = Clock::now();
         st.pending.push_back(d.content);
         st.pending_tris += xyz.size() / 9;

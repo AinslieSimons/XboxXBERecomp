@@ -192,6 +192,7 @@ HLE_STDCALL(XInputGetState, 2) {
             else p = input::Pad{true};
             if (read == track.back().read) LOGR("input: the pad recording ends at read %llu", (unsigned long long)read);
         }
+        if (input::g_on_read) input::g_on_read(read);
         // XBE_SHOT_READS="r1 r2 ..." (testing): a screenshot at each of those reads of controller 1, the same frames in
         // every playback of one recording
         static const std::vector<uint64_t> shots = [] {

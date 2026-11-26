@@ -6,6 +6,10 @@
 
 namespace input {
 
+// testing: told each read of controller 1, by its number, as the title makes it (XBE_PAD_PLAY and XBE_SHOT_READS go by
+// the same numbers), so that a test's changes fall on the same frames in every playback
+inline void (*g_on_read)(unsigned long long read) = nullptr;
+
 // the console controller's report, analog buttons are 0-255
 struct Pad {
     bool connected = false;

@@ -19,6 +19,10 @@ namespace ao {
 
 // the title's: whether a draw is static world geometry in world coordinates (may set g_scene)
 inline bool (*g_eligible)(const State&) = nullptr;
+// the title's, for an eligible draw: which side of its triangles is the outside. +1 the side cross(b - a, c - a) points to
+// (a, b, c as the draw lists a triangle's corners), -1 the other, 0 not known (drawn from both sides): then the side the
+// viewer is on when it is first drawn, with viewer set here
+inline int (*g_facing)(const State&, float viewer[3]) = nullptr;
 inline std::atomic<uint32_t> g_scene{0};     // the scene being drawn, 0 none
 inline std::atomic<float> g_strength{0.0f};  // 0 off, 1 the occlusion as baked
 // a debug view of the eligible draws, in place of their colour: 0 none, 1 the occlusion alone, 2 their vertex colour
