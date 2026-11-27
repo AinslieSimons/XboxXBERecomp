@@ -28,6 +28,11 @@ constexpr size_t kTriCapacity = size_t(16) << 20, kValCapacity = size_t(1536) <<
 constexpr float kSame = 0.1f;
 // in a record's triangle count: its grids are of both sides (Mesh::grid)
 constexpr uint32_t kTwoSides = 0x80000000u;
+// and this: some of its grids carry the lamps' light (Mesh::lit)
+constexpr uint32_t kHasLamps = 0x40000000u;
+// a lamp's light is stored up to this far from it whatever it faces or what stands between: the fitting itself, which gives
+// light and must not be darkened. Rays to a lamp stop this far short of it, inside its housing
+constexpr float kFitting = 0.5f, kLampGap = 0.4f, kLampGain = 1.6f;
 // a file's first eight bytes: the renderer's own bakes as it goes, and a scene baked whole beforehand
 constexpr char kMagicLive[8] = {'X', 'B', 'E', 'A', 'O', 'B', 'K', '1'};
 constexpr char kMagicWhole[8] = {'X', 'B', 'E', 'A', 'O', 'P', 'B', '1'};
@@ -37,6 +42,9 @@ struct Mesh {
     // each triangle's n, and a value a point, empty until baked. A mesh drawn from both sides (facing 0) has two of each
     // for a triangle: all of the side cross(b - a, c - a) points to, then all of the other
     std::vector<uint8_t> grid, values;
+    // empty, or one a grid: 1 where the grid's values are followed by as many again, the light the lamps give each point
+    // (0 to 255, shadowed), kept only for grids a lamp reaches
+    std::vector<uint8_t> lit;
     float eye[3] = {};        // the viewer when first drawn
     int32_t facing = 0;       // +1 outward along cross(b - a, c - a), -1 against it, 0 not known: drawn from both sides
     uint32_t baked_with = 0;  // the scene's triangles when baked
@@ -49,6 +57,8 @@ using Meshes = std::unordered_map<uint64_t, Mesh>;  // by the hash of the world 
 
 inline size_t ValuesOf(uint32_t n) { return size_t(n + 1) * (n + 2) / 2; }
 inline size_t TrianglesOf(const Mesh& m) { return m.xyz.size() / 9; }
+// the values grid g of a mesh takes
+inline size_t BlockOf(const Mesh& m, size_t g) { return ValuesOf(m.grid[g]) * (g < m.lit.size() && m.lit[g] ? 2 : 1); }
 inline bool TwoSided(const Mesh& m) { return !m.grid.empty() && m.grid.size() == 2 * TrianglesOf(m); }
 void Bounds(Mesh& m);
 // whether a one sided triangle's outside is against cross(b - a, c - a)
@@ -72,7 +82,14 @@ struct Settings {
     int pause_us = 1000;  // between command buffers, for a game's frames
 };
 
+// a lamp. Its light at d metres is (1 - d / reach)^2 x sqrt(facing) x kLampGain, no more than 1: pools rather than the
+// game's own falloff (0x409E0: whole to reach - fade), which with the reach stretched lit everything alike. fade is unused
+struct Lamp {
+    float place[3], reach, fade;
+};
+
 struct Stats {
+    size_t lit = 0;  // grids the lamps reach
     size_t meshes = 0, props = 0, triangles = 0, against_winding = 0, points = 0, buried = 0, values = 0;
 };
 
@@ -81,7 +98,9 @@ class Baker {
     bool Init(id<MTLDevice> dev, std::string& error);
     // the scene the next bakes see: 9 floats a triangle, and for each +1, -1 or 0 as Mesh::facing says of it
     bool Scene(const std::vector<float>& xyz, const std::vector<int8_t>& sides);
-    // fills grid and values of each mesh; first: its first triangle in the scene
+    // the lamps whose light the next bakes keep beside the occlusion (none: no second values)
+    void Lamps(const std::vector<Lamp>& lamps);
+    // fills grid, values and lit of each mesh; first: its first triangle in the scene
     bool Bake(const std::vector<std::pair<Mesh*, uint32_t>>& batch, const Settings& how, Stats& stats);
 
   private:
@@ -89,7 +108,8 @@ class Baker {
     id<MTLCommandQueue> queue_;
     id<MTLComputePipelineState> pso_;
     id<MTLAccelerationStructure> scene_;
-    id<MTLBuffer> verts_, sides_;
+    id<MTLBuffer> verts_, sides_, lamps_;
+    uint32_t lamp_count_ = 0;
 };
 
 }  // namespace gpu::ao::core

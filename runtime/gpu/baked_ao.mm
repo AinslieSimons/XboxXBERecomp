@@ -106,7 +106,7 @@ Meshes Load(uint32_t scene, size_t& records) {
     }
     // drawn from both sides and baked on one (an older bake): as new, to be baked on both
     for (auto& [content, m] : out)
-        if (!m.facing && !core::TwoSided(m)) m.grid.assign(core::TrianglesOf(m), 0), m.values.clear(), m.baked_with = 0;
+        if (!m.facing && !core::TwoSided(m)) m.grid.assign(core::TrianglesOf(m), 0), m.values.clear(), m.lit.clear(), m.baked_with = 0;
     return out;
 }
 
@@ -121,14 +121,15 @@ bool Upload(Store& s, Mesh& m) {
     if (!n || m.values.empty() || s.tri_at + n > kTriCapacity || s.val_at + m.values.size() > kValCapacity) return false;
     uint32_t* t = static_cast<uint32_t*>(s.tri.contents) + s.tri_at * 2;
     uint32_t off = uint32_t(s.val_at);
+    // an entry's second word: the grid's steps, and 0x100 where the lamps' light follows its values
     const bool two = core::TwoSided(m);
     const size_t tris = core::TrianglesOf(m);
     for (size_t i = 0; i < n; i++) {
         // two sides: a triangle's two entries beside each other (the grids are all of one side, then all of the other)
         const size_t e = two ? 2 * (i % tris) + i / tris : i;
         t[e * 2] = off;
-        t[e * 2 + 1] = m.grid[i];
-        off += uint32_t(ValuesOf(m.grid[i]));
+        t[e * 2 + 1] = m.grid[i] | (i < m.lit.size() && m.lit[i] ? 0x100u : 0u);
+        off += uint32_t(core::BlockOf(m, i));
     }
     std::memcpy(static_cast<uint8_t*>(s.val.contents) + s.val_at, m.values.data(), m.values.size());
     m.gpu = uint32_t(s.tri_at) + 1;
@@ -235,7 +236,7 @@ void Worker() {
                      stats.points ? 100.0 * double(stats.buried) / double(stats.points) : 0.0, with,
                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
             else
-                for (auto& [content, m] : work) m.values.clear();
+                for (auto& [content, m] : work) m.values.clear(), m.lit.clear();
         }
         lock.lock();
         if (s.scene != scene) continue;
@@ -246,6 +247,7 @@ void Worker() {
             Mesh& to = it->second;
             to.grid = std::move(m.grid);
             to.values = std::move(m.values);
+            to.lit = std::move(m.lit);
             to.baked_with = with;
             // baked again while drawn: the same grid, its new values in their old place
             if (to.gpu) std::memcpy(static_cast<uint8_t*>(s.val.contents) + to.val_at, to.values.data(), to.values.size());

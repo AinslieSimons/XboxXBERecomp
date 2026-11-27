@@ -20,7 +20,8 @@ const char* kBakeSource = R"(
 using namespace metal;
 using namespace raytracing;
 struct Point { uint tri; float a, b; };
-struct Params { uint rays; float radius, eps, layer, layer_cos, inset; };
+struct Params { uint rays; float radius, eps, layer, layer_cos, inset; uint lamps; float fitting, gap, gain; };
+struct Lamp { packed_float3 p; float reach, fade; };
 // weights moved to at least d metres from each edge (a small triangle's: at most 0.3 of the way across). A point on the
 // edge of an inside corner lies in the neighbouring surface's plane, and its rays pass that surface by: it came out open,
 // and the grid spread that light along the corner
@@ -33,14 +34,14 @@ float3 inset_weights(float3 A, float3 B, float3 C, float3 w, float d) {
 float radical(uint b) { return float(reverse_bits(b)) * 2.3283064365386963e-10; }
 kernel void bake(uint id [[thread_position_in_grid]], const device Point* pts [[buffer(0)]], const device packed_float3* v [[buffer(1)]],
                  device float* out [[buffer(2)]], constant Params& p [[buffer(3)]], primitive_acceleration_structure as [[buffer(4)]],
-                 const device char* sides [[buffer(5)]]) {
+                 const device char* sides [[buffer(5)]], const device Lamp* lamps [[buffer(6)]]) {
     Point x = pts[id];
     const bool back = (x.tri >> 31) != 0;  // the camera on the other side of the triangle's winding
     x.tri &= 0x7FFFFFFFu;
     float3 A = v[x.tri * 3], B = v[x.tri * 3 + 1], C = v[x.tri * 3 + 2];
     float3 n = cross(B - A, C - A);
     float l = length(n);
-    if (l < 1e-9) { out[id] = 1; return; }
+    if (l < 1e-9) { out[id * 2] = 1; out[id * 2 + 1] = 0; return; }
     n /= l;
     const float3 at_w = inset_weights(A, B, C, float3(1.0 - x.a - x.b, x.a, x.b), p.inset);
     float3 o = A * at_w.x + B * at_w.y + C * at_w.z;
@@ -78,13 +79,43 @@ kernel void bake(uint id [[thread_position_in_grid]], const device Point* pts [[
             if (dot(r.direction, h) * float(sides[t]) > 0) behind += 1;
         }
         const float open = 1 - occluded / float(p.rays);
+        // the lamps' light here: the most any one gives (they hang a few metres apart, and added up they were full nearly
+        // everywhere, with no pools left). Falling with the square of what is left of its reach, softened by how it faces
+        // the point; one ray each to a lamp that could raise it
+        float light = 0;
+        for (uint i = 0; i < p.lamps; i++) {
+            const float3 to = float3(lamps[i].p) - (o + m * p.eps);
+            const float d = length(to);
+            if (d >= lamps[i].reach) continue;
+            if (d < p.fitting) { light = 1; break; }
+            const float3 dir = to / d;
+            const float facing = dot(m, dir);
+            if (facing <= 0) continue;
+            const float left = saturate(1 - d / lamps[i].reach), gives = min(left * left * sqrt(facing) * p.gain, 1.0);
+            if (gives <= light) continue;
+            r.origin = o + m * p.eps;
+            r.direction = dir;
+            r.max_distance = max(d - p.gap, p.eps * 2);
+            q.reset(r, as, ip);
+            while (q.next()) {
+                if (q.get_candidate_intersection_type() != intersection_type::triangle) continue;
+                const uint t = q.get_candidate_primitive_id();
+                float3 h = cross(v[t * 3 + 1] - v[t * 3], v[t * 3 + 2] - v[t * 3]);
+                const float hl = length(h);
+                const float3 at = r.origin + r.direction * q.get_candidate_triangle_distance();
+                if (hl > 1e-9 && abs(dot(h / hl, n)) > p.layer_cos && abs(dot(at - o, n)) < p.layer) continue;
+                q.commit_triangle_intersection();
+            }
+            if (q.get_committed_intersection_type() == intersection_type::none) light = gives;
+        }
+        out[id * 2 + 1] = light;
         // a quarter of the rays or more met a surface from behind: the point is in or half in something solid (a post through a rail), where no
         // pixel shows it. Marked (below 0) to take its value from the points beside it
         if (behind > 0.25 * float(p.rays)) {
-            out[id] = -1 - open;
+            out[id * 2] = -1 - open;
             return;
         }
-        out[id] = open;
+        out[id * 2] = open;
     }
 }
 )";
@@ -193,13 +224,15 @@ bool Read(const std::filesystem::path& path, const char magic[8], uint64_t& made
         const size_t got = std::fread(&content, 1, 8, f);
         if (!got && std::feof(f) && whole) *whole = true;
         if (got != 8 || std::fread(head, 12, 1, f) != 1) break;
-        const uint32_t tris = head[0] & ~kTwoSides, grids = head[0] & kTwoSides ? 2 * tris : tris;
+        const uint32_t tris = head[0] & ~(kTwoSides | kHasLamps), grids = head[0] & kTwoSides ? 2 * tris : tris;
         if (tris > (1u << 22) || head[2] > (1u << 28)) break;
         Mesh m;
         m.xyz.resize(size_t(tris) * 9);
         m.grid.resize(grids);
         m.values.resize(head[2]);
+        if (head[0] & kHasLamps) m.lit.resize(grids);
         if (std::fread(m.xyz.data(), 4, m.xyz.size(), f) != m.xyz.size() || std::fread(m.grid.data(), 1, m.grid.size(), f) != m.grid.size() ||
+            (!m.lit.empty() && std::fread(m.lit.data(), 1, m.lit.size(), f) != m.lit.size()) ||
             std::fread(m.values.data(), 1, m.values.size(), f) != m.values.size())
             break;  // cut off
         if (std::fread(m.eye, 4, 3, f) != 3 || std::fread(&m.facing, 4, 1, f) != 1 || std::fread(&m.object, 8, 1, f) != 1) break;
@@ -229,7 +262,8 @@ void Write(const std::filesystem::path& path, const char magic[8], uint64_t made
     for (auto& [content, m] : meshes) {
         const uint32_t tris = uint32_t(m->xyz.size() / 9);
         const bool two = TwoSided(*m);
-        const uint32_t head[3] = {tris | (two ? kTwoSides : 0u), m->baked_with, uint32_t(m->values.size())};
+        const bool lamps = !m->lit.empty() && m->lit.size() == m->grid.size();
+        const uint32_t head[3] = {tris | (two ? kTwoSides : 0u) | (lamps ? kHasLamps : 0u), m->baked_with, uint32_t(m->values.size())};
         std::fwrite(&content, 8, 1, f);
         std::fwrite(head, 12, 1, f);
         std::fwrite(m->xyz.data(), 4, m->xyz.size(), f);
@@ -238,6 +272,7 @@ void Write(const std::filesystem::path& path, const char magic[8], uint64_t made
             none.assign(tris, 0);
             std::fwrite(none.data(), 1, tris, f);
         }
+        if (lamps) std::fwrite(m->lit.data(), 1, m->lit.size(), f);
         std::fwrite(m->values.data(), 1, m->values.size(), f);
         std::fwrite(m->eye, 4, 3, f);
         std::fwrite(&m->facing, 4, 1, f);
@@ -256,6 +291,13 @@ bool Baker::Init(id<MTLDevice> dev, std::string& error) {
     if (lib) pso_ = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"bake"] error:&err];
     if (!pso_) error = err ? err.localizedDescription.UTF8String : "no pipeline";
     return pso_ != nil;
+}
+
+void Baker::Lamps(const std::vector<Lamp>& lamps) {
+    lamp_count_ = uint32_t(lamps.size());
+    const Lamp none{};
+    lamps_ = [dev_ newBufferWithBytes:lamps.empty() ? &none : lamps.data() length:std::max<size_t>(lamps.size(), 1) * sizeof(Lamp)
+                              options:MTLResourceStorageModeShared];
 }
 
 bool Baker::Scene(const std::vector<float>& xyz, const std::vector<int8_t>& sides) {
@@ -287,6 +329,7 @@ bool Baker::Scene(const std::vector<float>& xyz, const std::vector<int8_t>& side
 
 bool Baker::Bake(const std::vector<std::pair<Mesh*, uint32_t>>& batch, const Settings& how, Stats& stats) {
     if (!scene_) return false;
+    if (!lamps_) Lamps({});
     // the points: each triangle's grid, pulled a hair inside so a point on an edge is on the triangle (the kernel then
     // keeps them kInset from the edges)
     std::vector<Point> pts;
@@ -311,12 +354,14 @@ bool Baker::Bake(const std::vector<std::pair<Mesh*, uint32_t>>& batch, const Set
     }
     if (pts.empty()) return true;
     id<MTLBuffer> pb = [dev_ newBufferWithBytes:pts.data() length:pts.size() * sizeof(Point) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> ob = [dev_ newBufferWithLength:pts.size() * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> ob = [dev_ newBufferWithLength:pts.size() * 8 options:MTLResourceStorageModeShared];
     if (!pb || !ob) return false;
     const struct {
         uint32_t rays;
         float radius, eps, layer, layer_cos, inset;
-    } params{how.rays, kRadius, kEps, kLayer, kLayerCos, kInset};
+        uint32_t lamps;
+        float fitting, gap, gain;
+    } params{how.rays, kRadius, kEps, kLayer, kLayerCos, kInset, lamp_count_, kFitting, kLampGap, kLampGain};
     const size_t per = size_t(std::max<uint64_t>(1, kRaysPerBuffer / how.rays));
     for (size_t at = 0; at < pts.size(); at += per) {
         const size_t n = std::min(per, pts.size() - at);
@@ -326,10 +371,11 @@ bool Baker::Bake(const std::vector<std::pair<Mesh*, uint32_t>>& batch, const Set
             [e setComputePipelineState:pso_];
             [e setBuffer:pb offset:at * sizeof(Point) atIndex:0];
             [e setBuffer:verts_ offset:0 atIndex:1];
-            [e setBuffer:ob offset:at * 4 atIndex:2];
+            [e setBuffer:ob offset:at * 8 atIndex:2];
             [e setBytes:&params length:sizeof params atIndex:3];
             [e setAccelerationStructure:scene_ atBufferIndex:4];
             [e setBuffer:sides_ offset:0 atIndex:5];
+            [e setBuffer:lamps_ offset:0 atIndex:6];
             [e useResource:verts_ usage:MTLResourceUsageRead];
             [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(pso_.threadExecutionWidth, 1, 1)];
             [e endEncoding];
@@ -340,31 +386,48 @@ bool Baker::Bake(const std::vector<std::pair<Mesh*, uint32_t>>& batch, const Set
         if (how.pause_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(how.pause_us));
     }
     stats.points += pts.size();
-    float* v = static_cast<float*>(ob.contents);
+    const float* v = static_cast<const float*>(ob.contents);
     size_t at = 0;
     std::vector<std::pair<size_t, float>> filled;
+    std::vector<float> open, lamp;
     for (auto& [m, first] : batch) {
         m->values.clear();
-        for (uint8_t& grid : m->grid) {
-            const int k = grid;
-            float* t = v + at;
-            at += ValuesOf(uint32_t(k));
-            stats.buried += FillBuried(t, k, filled);
+        m->lit.assign(m->grid.size(), 0);
+        bool any = false;
+        for (size_t g = 0; g < m->grid.size(); g++) {
+            const int k = m->grid[g];
+            const size_t count = ValuesOf(uint32_t(k));
+            open.resize(count), lamp.resize(count);
+            bool reached = false;
+            for (size_t i = 0; i < count; i++) {
+                open[i] = v[(at + i) * 2];
+                lamp[i] = v[(at + i) * 2 + 1];
+                reached = reached || (open[i] >= 0 && lamp[i] * 255.0f >= 2.0f);
+                if (open[i] < 0) lamp[i] = -1 - lamp[i];  // a buried point's lamp light too comes from beside it
+            }
+            at += count;
+            stats.buried += FillBuried(open.data(), k, filled);
+            FillBuried(lamp.data(), k, filled);
             int step = 1;
             if (how.keep_rms > 0)
                 for (uint32_t n : kSteps) {  // fewest first
                     if (int(n) >= k) break;
-                    if (k % int(n) == 0 && Fits(t, k, k / int(n), how)) {
+                    if (k % int(n) == 0 && Fits(open.data(), k, k / int(n), how) && (!reached || Fits(lamp.data(), k, k / int(n), how))) {
                         step = k / int(n);
                         break;
                     }
                 }
             const int n = k / step;
-            grid = uint8_t(n);
-            for (int r = 0; r <= n; r++)
-                for (int c = 0; c <= n - r; c++)
-                    m->values.push_back(uint8_t(std::lround(std::clamp(t[Index(k, r * step, c * step)], 0.0f, 1.0f) * 255.0f)));
+            m->grid[g] = uint8_t(n);
+            auto keep = [&](const std::vector<float>& t) {
+                for (int r = 0; r <= n; r++)
+                    for (int c = 0; c <= n - r; c++)
+                        m->values.push_back(uint8_t(std::lround(std::clamp(t[Index(k, r * step, c * step)], 0.0f, 1.0f) * 255.0f)));
+            };
+            keep(open);
+            if (reached) keep(lamp), m->lit[g] = 1, any = true, stats.lit++;
         }
+        if (!any) m->lit.clear();
         stats.values += m->values.size();
     }
     return true;

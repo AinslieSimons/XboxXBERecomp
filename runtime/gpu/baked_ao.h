@@ -30,8 +30,12 @@ inline bool (*g_cross_clockwise)(const State&) = nullptr;
 constexpr uint32_t kBothSides = 0x80000000u, kCrossClockwise = 0x40000000u, kEntry = 0x3FFFFFFFu;
 inline std::atomic<uint32_t> g_scene{0};     // the scene being drawn, 0 none
 inline std::atomic<float> g_strength{0.0f};  // 0 off, 1 the occlusion as baked
+// where the bake kept the lamps' light (tools/aobake --lamps): how much of the occlusion's darkening it takes back there
+// (0 none, 1 all of it where the light is full), how much it brightens there (1 twice as bright at full light), and the
+// power the light is raised to first (above 1 tightens the pools, below 1 spreads them)
+inline std::atomic<float> g_lamp_keep{0.0f}, g_lamp_boost{0.0f}, g_lamp_focus{1.0f};
 // a debug view of the eligible draws, in place of their colour: 0 none, 1 the occlusion alone, 2 their vertex colour
-// alone (a title's baked light). XBE_AO_DEBUG sets the start
+// alone (a title's baked light), 13 the lamps' light alone. XBE_AO_DEBUG sets the start
 inline std::atomic<uint32_t> g_view{0};
 // g_view 8 leaves out blended 3D draws: all of them, or with any set only those of these vertex programs (microcode hashes)
 inline std::atomic<uint64_t> g_hide[8]{};
