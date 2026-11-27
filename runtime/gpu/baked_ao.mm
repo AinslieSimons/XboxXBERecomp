@@ -33,8 +33,16 @@ using Clock = std::chrono::steady_clock;
 // meshes are wound either way: roads face down, barriers out, and every visible face reports front facing). A hit on a surface facing within about 18 degrees of the
 // point's own and less than kLayer from its plane is not an occluder: the city's roads are laid in overlapping layers
 // (nearly half of Hong Kong's ground cells hold two within 30 cm), which otherwise darken each other a flat grey
-constexpr float kTexel = 0.25f, kRadius = 8.0f, kEps = 0.02f, kLayer = 0.25f, kLayerCos = 0.95f;
-constexpr uint32_t kCap = 16, kRays = 128;
+constexpr float kRadius = 8.0f, kEps = 0.02f, kLayer = 0.25f, kLayerCos = 0.95f;
+constexpr uint32_t kRays = 128;
+// XBE_AO_TEXEL (metres) and XBE_AO_CAP (testing, to compare): the grid's spacing, and the most steps along a triangle's
+// longest edge. A city's walls are mostly triangles tens of metres long, so the cap sets their spacing
+float EnvOr(const char* name, float otherwise, float least, float most) {
+    const char* e = std::getenv(name);
+    return e && *e ? std::clamp(float(std::atof(e)), least, most) : otherwise;
+}
+const float kTexel = EnvOr("XBE_AO_TEXEL", 0.25f, 0.05f, 4.0f);
+const uint32_t kCap = uint32_t(EnvOr("XBE_AO_CAP", 16, 1, 255));  // a byte a triangle holds its steps
 constexpr uint32_t kFormat = 5;                                      // the file's layout and the bake's method
 constexpr size_t kTriCapacity = size_t(4) << 20, kValCapacity = size_t(128) << 20;
 constexpr uint64_t kRaysPerBuffer = uint64_t(4) << 20;               // one command buffer's rays: about a millisecond
