@@ -3255,10 +3255,8 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         }
         SqueezeBeyond(s, c.hud);
         if (baked) {
-            // a strip drawn as one: Apple GPUs give its odd triangles' barycentrics in the order the bake's list
-            // (gpu/vertex.cpp ListIndices) has them; XBE_AO_FLIP=1 swaps the first two (diagonal seams on walls when wrong)
-            static const bool flip = std::getenv("XBE_AO_FLIP") && *std::getenv("XBE_AO_FLIP") == '1';
-            c.aoc[0] = float(ao::g_draw - 1), c.aoc[1] = std::min(ao_strength, 1.0f), c.aoc[2] = a.strip && flip ? 1.0f : 0.0f, c.aoc[3] = float(ao_view);
+            // aoc.z: a strip drawn as one, whose odd triangles' barycentrics the shader reorders (shaders.cpp bakedao_weights)
+            c.aoc[0] = float(ao::g_draw - 1), c.aoc[1] = std::min(ao_strength, 1.0f), c.aoc[2] = a.strip ? 1.0f : 0.0f, c.aoc[3] = float(ao_view);
             c.aor[0] = float(ao_rays);
         }
         if (traced) {

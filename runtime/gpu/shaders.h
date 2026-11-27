@@ -155,7 +155,7 @@ struct DrawConstants {
     // longest ray, how far from the pixel it starts; rows 4 to 6 the cube's direction turned into the scene
     float trace[8][4];
     // PixelKey::ao: the draw's first triangle in the occlusion buffers, its strength (0 to 1), odd strip triangles'
-    // barycentrics in the other order (1), the occlusion alone in place of the
+    // barycentrics reordered (1, a strip drawn as one), the occlusion alone in place of the
     // colour (1, XBE_AO_DEBUG)
     float aoc[4];
     float aor[4];  // PixelKey::ao 2: the rays a pixel
