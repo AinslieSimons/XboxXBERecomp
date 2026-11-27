@@ -1,0 +1,86 @@
+// The baked occlusion's core (gpu/baked_ao.h): the meshes, their files and the ray tracing that fills their grids. Used
+// by the renderer, which bakes as a game draws, and by tools/aobake, which bakes a whole collected scene beforehand.
+// Plain Metal and the standard library only. Objective-C++.
+#pragma once
+#import <Metal/Metal.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace gpu::ao::core {
+
+// a bake: kRays cosine-weighted rays a point, kRadius metres long, from kEps off the surface on its outer side. A hit on
+// a surface facing within about 18 degrees of the point's own and less than kLayer from its plane is not an occluder: the
+// city's roads are laid in overlapping layers (nearly half of Hong Kong's ground cells hold two within 30 cm), which
+// otherwise darken each other a flat grey. Points keep kInset from their triangle's edges
+constexpr float kRadius = 8.0f, kEps = 0.02f, kLayer = 0.25f, kLayerCos = 0.95f, kInset = 0.05f;
+constexpr uint32_t kFormat = 9;  // the files' record layout and the bake's method
+constexpr size_t kTriCapacity = size_t(4) << 20, kValCapacity = size_t(128) << 20;  // the renderer's buffers
+// one prop placed again: every corner within so far
+constexpr float kSame = 0.1f;
+// a file's first eight bytes: the renderer's own bakes as it goes, and a scene baked whole beforehand
+constexpr char kMagicLive[8] = {'X', 'B', 'E', 'A', 'O', 'B', 'K', '1'};
+constexpr char kMagicWhole[8] = {'X', 'B', 'E', 'A', 'O', 'P', 'B', '1'};
+
+struct Mesh {
+    std::vector<float> xyz;  // 9 a triangle, as the draw lists them
+    std::vector<uint8_t> grid, values;  // each triangle's n; a value a point, empty until baked
+    float eye[3] = {};        // the viewer when first drawn
+    int32_t facing = 0;       // +1 outward along cross(b - a, c - a), -1 against it, 0 not known: the side facing eye
+    uint32_t baked_with = 0;  // the scene's triangles when baked
+    uint32_t gpu = 0;         // the renderer's: first triangle in its buffers plus one, 0 not there
+    uint32_t val_at = 0;      // its first value there, while gpu
+    uint64_t object = 0;      // a prop's: its object space triangles' hash, to know it again placed a hair off. 0 the world's own
+    float lo[3] = {}, hi[3] = {};
+};
+using Meshes = std::unordered_map<uint64_t, Mesh>;  // by the hash of the world space triangles
+
+inline size_t ValuesOf(uint32_t n) { return size_t(n + 1) * (n + 2) / 2; }
+void Bounds(Mesh& m);
+// whether a triangle's outside is against cross(b - a, c - a); by_facing false ignores facing (testing)
+bool Turned(const Mesh& m, const float* corners, bool by_facing = true);
+// a prop of this object with every corner within kSame
+bool SameCorners(const std::vector<float>& a, const std::vector<float>& b);
+
+// a file: the magic, a hash of how it was made, then a record a mesh (the last of one content counts). Read returns
+// false for no file or another magic; made is the file's hash; whole false where the last record is cut off
+bool Read(const std::filesystem::path& path, const char magic[8], uint64_t& made, Meshes& out, size_t& records, bool* whole = nullptr);
+// appends the records, or with fresh (or no file there yet) writes the file anew, whole or not at all
+void Write(const std::filesystem::path& path, const char magic[8], uint64_t made,
+           const std::vector<std::pair<uint64_t, const Mesh*>>& meshes, bool fresh = false);
+
+struct Settings {
+    float texel = 0.25f;  // metres a step along a triangle's longest edge, at most cap steps (at most 255)
+    uint32_t cap = 16, rays = 128;
+    // above 0: a triangle is sampled at that spacing and keeps the fewest of its steps whose straight lines come within
+    // these of every sample (values of 255: the root mean square and the largest)
+    float keep_rms = 0, keep_max = 0;
+    int pause_us = 1000;  // between command buffers, for a game's frames
+};
+
+struct Stats {
+    size_t meshes = 0, props = 0, triangles = 0, against_winding = 0, points = 0, buried = 0, values = 0;
+};
+
+class Baker {
+  public:
+    bool Init(id<MTLDevice> dev, std::string& error);
+    // the scene the next bakes see: 9 floats a triangle, and for each +1, -1 or 0 as Mesh::facing says of it
+    bool Scene(const std::vector<float>& xyz, const std::vector<int8_t>& sides);
+    // fills grid and values of each mesh; first: its first triangle in the scene
+    bool Bake(const std::vector<std::pair<Mesh*, uint32_t>>& batch, const Settings& how, Stats& stats);
+
+  private:
+    id<MTLDevice> dev_;
+    id<MTLCommandQueue> queue_;
+    id<MTLComputePipelineState> pso_;
+    id<MTLAccelerationStructure> scene_;
+    id<MTLBuffer> verts_, sides_;
+};
+
+}  // namespace gpu::ao::core

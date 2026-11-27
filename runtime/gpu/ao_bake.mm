@@ -1,0 +1,374 @@
+// The baked occlusion's core: gpu/ao_bake.h says what it is.
+#include "gpu/ao_bake.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <thread>
+
+namespace gpu::ao::core {
+namespace {
+
+constexpr uint64_t kRaysPerBuffer = uint64_t(4) << 20;  // one command buffer's rays: about a millisecond
+// the step counts a grid may take: each has several that divide it, whose points are among its own
+constexpr uint32_t kSteps[] = {1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128};
+
+const char* kBakeSource = R"(
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace raytracing;
+struct Point { uint tri; float a, b; };
+struct Params { uint rays; float radius, eps, layer, layer_cos, inset; };
+// weights moved to at least d metres from each edge (a small triangle's: at most 0.3 of the way across). A point on the
+// edge of an inside corner lies in the neighbouring surface's plane, and its rays pass that surface by: it came out open,
+// and the grid spread that light along the corner
+float3 inset_weights(float3 A, float3 B, float3 C, float3 w, float d) {
+    const float area2 = length(cross(B - A, C - A));
+    const float3 m = min(d * float3(length(C - B), length(A - C), length(B - A)) / max(area2, 1e-9), 0.3);
+    const float3 over = max(w - m, 0.0);
+    return m + over * ((1.0 - (m.x + m.y + m.z)) / max(over.x + over.y + over.z, 1e-9));
+}
+float radical(uint b) { return float(reverse_bits(b)) * 2.3283064365386963e-10; }
+kernel void bake(uint id [[thread_position_in_grid]], const device Point* pts [[buffer(0)]], const device packed_float3* v [[buffer(1)]],
+                 device float* out [[buffer(2)]], constant Params& p [[buffer(3)]], primitive_acceleration_structure as [[buffer(4)]],
+                 const device char* sides [[buffer(5)]]) {
+    Point x = pts[id];
+    const bool back = (x.tri >> 31) != 0;  // the camera on the other side of the triangle's winding
+    x.tri &= 0x7FFFFFFFu;
+    float3 A = v[x.tri * 3], B = v[x.tri * 3 + 1], C = v[x.tri * 3 + 2];
+    float3 n = cross(B - A, C - A);
+    float l = length(n);
+    if (l < 1e-9) { out[id] = 1; return; }
+    n /= l;
+    const float3 at_w = inset_weights(A, B, C, float3(1.0 - x.a - x.b, x.a, x.b), p.inset);
+    float3 o = A * at_w.x + B * at_w.y + C * at_w.z;
+    float3 u = normalize(abs(n.x) > 0.5 ? float3(n.y, -n.x, 0) : float3(0, n.z, -n.y)), w = cross(n, u);
+    intersection_params ip;
+    ip.set_triangle_cull_mode(triangle_cull_mode::none);
+    intersection_query<triangle_data> q;
+    ray r;
+    r.min_distance = p.eps;
+    r.max_distance = p.radius;
+    float j1 = fract(float(id) * 0.7548776662), j2 = fract(float(id) * 0.5698402910);
+    {
+        float3 m = back ? -n : n;
+        // the nearest hit of each ray, and how many of those are met from behind
+        float occluded = 0, behind = 0;
+        for (uint i = 0; i < p.rays; i++) {
+            float r1 = fract((float(i) + 0.5) / float(p.rays) + j1), r2 = fract(radical(i) + j2);
+            float s = sqrt(r1), ph = 6.2831853 * r2;
+            r.origin = o + m * p.eps;
+            r.direction = normalize(u * (s * cos(ph)) + w * (s * sin(ph)) + m * sqrt(max(0.0, 1 - r1)));
+            q.reset(r, as, ip);
+            while (q.next()) {
+                if (q.get_candidate_intersection_type() != intersection_type::triangle) continue;
+                const uint t = q.get_candidate_primitive_id();
+                float3 h = cross(v[t * 3 + 1] - v[t * 3], v[t * 3 + 2] - v[t * 3]);
+                const float hl = length(h);
+                const float3 at = r.origin + r.direction * q.get_candidate_triangle_distance();
+                if (hl > 1e-9 && abs(dot(h / hl, n)) > p.layer_cos && abs(dot(at - o, n)) < p.layer) continue;  // a layer of this surface
+                q.commit_triangle_intersection();
+            }
+            if (q.get_committed_intersection_type() == intersection_type::none) continue;
+            occluded += 1;
+            const uint t = q.get_committed_primitive_id();
+            const float3 h = cross(v[t * 3 + 1] - v[t * 3], v[t * 3 + 2] - v[t * 3]);
+            if (dot(r.direction, h) * float(sides[t]) > 0) behind += 1;
+        }
+        const float open = 1 - occluded / float(p.rays);
+        // a quarter of the rays or more met a surface from behind: the point is in or half in something solid (a post through a rail), where no
+        // pixel shows it. Marked (below 0) to take its value from the points beside it
+        if (behind > 0.25 * float(p.rays)) {
+            out[id] = -1 - open;
+            return;
+        }
+        out[id] = open;
+    }
+}
+)";
+
+struct Point {
+    uint32_t tri;
+    float a, b;
+};
+
+uint32_t GridOf(const float* p, const Settings& how) {
+    float longest = 0;
+    for (int a = 0; a < 3; a++) {
+        const float* u = p + a * 3;
+        const float* v = p + ((a + 1) % 3) * 3;
+        const float d[3] = {u[0] - v[0], u[1] - v[1], u[2] - v[2]};
+        longest = std::max(longest, std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]));
+    }
+    const uint32_t wanted = std::clamp(uint32_t(std::ceil(longest / how.texel)), 1u, std::min(how.cap, 255u));
+    if (how.keep_rms <= 0) return wanted;
+    for (uint32_t n : kSteps)
+        if (n >= wanted) return std::min(n, std::max(how.cap, 1u));
+    return 128;
+}
+
+size_t Index(int k, int r, int c) { return size_t(r * (k + 1) - r * (r - 1) / 2 + c); }
+
+// the buried points of one triangle's grid (below 0, the kernel) take the mean of the points beside them that are not,
+// spreading inward; a triangle buried whole keeps what its rays saw. Returns how many were buried
+size_t FillBuried(float* t, int k, std::vector<std::pair<size_t, float>>& filled) {
+    size_t buried = 0;
+    for (size_t i = 0; i < ValuesOf(uint32_t(k)); i++) buried += t[i] < 0;
+    if (!buried) return 0;
+    for (;;) {
+        filled.clear();
+        for (int r = 0; r <= k; r++)
+            for (int c = 0; c <= k - r; c++) {
+                if (!(t[Index(k, r, c)] < 0)) continue;
+                const int beside[6][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, -1}, {-1, 1}};
+                float sum = 0;
+                int n = 0;
+                for (const auto& d : beside) {
+                    const int y = r + d[0], x = c + d[1];
+                    if (y >= 0 && x >= 0 && y + x <= k && t[Index(k, y, x)] >= 0) sum += t[Index(k, y, x)], n++;
+                }
+                if (n) filled.emplace_back(Index(k, r, c), sum / float(n));
+            }
+        if (filled.empty()) break;
+        for (const auto& [i, value] : filled) t[i] = value;
+    }
+    for (size_t i = 0; i < ValuesOf(uint32_t(k)); i++)
+        if (t[i] < 0) t[i] = -1 - t[i];
+    return buried;
+}
+
+// whether every step'th point of the fine grid, read as the pixel shader reads a grid (gpu/shaders.cpp bakedao_at), comes
+// within the limits of all of its points
+bool Fits(const float* fine, int k, int step, const Settings& how) {
+    const int n = k / step;
+    auto at = [&](int r, int c) { return fine[Index(k, r * step, std::min(c, n - r) * step)]; };
+    double sum = 0;
+    for (int fr = 0; fr <= k; fr++)
+        for (int fc = 0; fc <= k - fr; fc++) {
+            const float fu = float(fr) / float(step), fv = float(fc) / float(step);
+            const int r = std::min(int(fu), n - 1), c = std::min(int(fv), n - 1);
+            const float a = fu - float(r), b = fv - float(c);
+            float v;
+            if (r + c >= n) v = at(r, c);
+            else if (a + b <= 1) v = at(r, c) * (1 - a - b) + at(r + 1, c) * a + at(r, c + 1) * b;
+            else v = at(r + 1, c + 1) * (a + b - 1) + at(r + 1, c) * (1 - b) + at(r, c + 1) * (1 - a);
+            const float off = std::fabs(v - fine[Index(k, fr, fc)]) * 255.0f;
+            if (off > how.keep_max) return false;
+            sum += double(off) * off;
+        }
+    return sum <= double(how.keep_rms) * how.keep_rms * double(ValuesOf(uint32_t(k)));
+}
+
+}  // namespace
+
+void Bounds(Mesh& m) {
+    for (int a = 0; a < 3; a++) m.lo[a] = 1e30f, m.hi[a] = -1e30f;
+    for (size_t i = 0; i < m.xyz.size(); i++) m.lo[i % 3] = std::min(m.lo[i % 3], m.xyz[i]), m.hi[i % 3] = std::max(m.hi[i % 3], m.xyz[i]);
+}
+
+bool Turned(const Mesh& m, const float* q, bool by_facing) {
+    if (m.facing && by_facing) return m.facing < 0;
+    const float e1[3] = {q[3] - q[0], q[4] - q[1], q[5] - q[2]}, e2[3] = {q[6] - q[0], q[7] - q[1], q[8] - q[2]};
+    const float nx = e1[1] * e2[2] - e1[2] * e2[1], ny = e1[2] * e2[0] - e1[0] * e2[2], nz = e1[0] * e2[1] - e1[1] * e2[0];
+    const float to[3] = {m.eye[0] - (q[0] + q[3] + q[6]) / 3, m.eye[1] - (q[1] + q[4] + q[7]) / 3, m.eye[2] - (q[2] + q[5] + q[8]) / 3};
+    return nx * to[0] + ny * to[1] + nz * to[2] < 0;
+}
+
+bool SameCorners(const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++)
+        if (!(std::fabs(a[i] - b[i]) < kSame)) return false;
+    return true;
+}
+
+bool Read(const std::filesystem::path& path, const char magic[8], uint64_t& made, Meshes& out, size_t& records, bool* whole) {
+    records = 0;
+    if (whole) *whole = false;
+    FILE* f = std::fopen(path.string().c_str(), "rb");
+    if (!f) return false;
+    char have[8];
+    if (std::fread(have, 8, 1, f) != 1 || std::memcmp(have, magic, 8) || std::fread(&made, 8, 1, f) != 1) {
+        std::fclose(f);
+        return false;
+    }
+    for (;;) {
+        uint64_t content;
+        uint32_t head[3];  // triangles, baked with, values
+        const size_t got = std::fread(&content, 1, 8, f);
+        if (!got && std::feof(f) && whole) *whole = true;
+        if (got != 8 || std::fread(head, 12, 1, f) != 1 || head[0] > (1u << 22) || head[2] > (1u << 28)) break;
+        Mesh m;
+        m.xyz.resize(size_t(head[0]) * 9);
+        m.grid.resize(head[0]);
+        m.values.resize(head[2]);
+        if (std::fread(m.xyz.data(), 4, m.xyz.size(), f) != m.xyz.size() || std::fread(m.grid.data(), 1, m.grid.size(), f) != m.grid.size() ||
+            std::fread(m.values.data(), 1, m.values.size(), f) != m.values.size())
+            break;  // cut off
+        if (std::fread(m.eye, 4, 3, f) != 3 || std::fread(&m.facing, 4, 1, f) != 1 || std::fread(&m.object, 8, 1, f) != 1) break;
+        Bounds(m);
+        m.baked_with = head[1];
+        out[content] = std::move(m);
+        records++;
+    }
+    std::fclose(f);
+    return true;
+}
+
+void Write(const std::filesystem::path& path, const char magic[8], uint64_t made,
+           const std::vector<std::pair<uint64_t, const Mesh*>>& meshes, bool fresh) {
+    namespace fs = std::filesystem;
+    const fs::path tmp = fs::path(path).concat(".new");
+    std::error_code ec;
+    if (!path.parent_path().empty()) fs::create_directories(path.parent_path(), ec);
+    const bool header = fresh || !fs::exists(path, ec);
+    FILE* f = std::fopen((fresh ? tmp : path).string().c_str(), fresh ? "wb" : "ab");
+    if (!f) return;
+    if (header) {
+        std::fwrite(magic, 8, 1, f);
+        std::fwrite(&made, 8, 1, f);
+    }
+    std::vector<uint8_t> none;
+    for (auto& [content, m] : meshes) {
+        const uint32_t tris = uint32_t(m->xyz.size() / 9);
+        const uint32_t head[3] = {tris, m->baked_with, uint32_t(m->values.size())};
+        std::fwrite(&content, 8, 1, f);
+        std::fwrite(head, 12, 1, f);
+        std::fwrite(m->xyz.data(), 4, m->xyz.size(), f);
+        if (m->grid.size() == tris) std::fwrite(m->grid.data(), 1, tris, f);
+        else {  // not baked
+            none.assign(tris, 0);
+            std::fwrite(none.data(), 1, tris, f);
+        }
+        std::fwrite(m->values.data(), 1, m->values.size(), f);
+        std::fwrite(m->eye, 4, 3, f);
+        std::fwrite(&m->facing, 4, 1, f);
+        std::fwrite(&m->object, 8, 1, f);
+    }
+    const bool good = !std::ferror(f);
+    std::fclose(f);
+    if (fresh && good) fs::rename(tmp, path, ec);
+}
+
+bool Baker::Init(id<MTLDevice> dev, std::string& error) {
+    dev_ = dev;
+    queue_ = [dev newCommandQueue];
+    NSError* err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:@(kBakeSource) options:nil error:&err];
+    if (lib) pso_ = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"bake"] error:&err];
+    if (!pso_) error = err ? err.localizedDescription.UTF8String : "no pipeline";
+    return pso_ != nil;
+}
+
+bool Baker::Scene(const std::vector<float>& xyz, const std::vector<int8_t>& sides) {
+    scene_ = nil;
+    if (xyz.empty() || sides.size() != xyz.size() / 9) return false;
+    verts_ = [dev_ newBufferWithBytes:xyz.data() length:xyz.size() * 4 options:MTLResourceStorageModeShared];
+    sides_ = [dev_ newBufferWithBytes:sides.data() length:sides.size() options:MTLResourceStorageModeShared];
+    MTLAccelerationStructureTriangleGeometryDescriptor* g = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+    g.vertexBuffer = verts_;
+    g.vertexStride = 12;
+    g.triangleCount = xyz.size() / 9;
+    g.opaque = NO;  // every hit to the bake's query, which leaves out layers
+    MTLPrimitiveAccelerationStructureDescriptor* d = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    d.geometryDescriptors = @[ g ];
+    const MTLAccelerationStructureSizes sz = [dev_ accelerationStructureSizesWithDescriptor:d];
+    id<MTLAccelerationStructure> as = [dev_ newAccelerationStructureWithSize:sz.accelerationStructureSize];
+    id<MTLBuffer> scratch = [dev_ newBufferWithLength:std::max<NSUInteger>(sz.buildScratchBufferSize, 256) options:MTLResourceStorageModePrivate];
+    if (!as || !scratch) return false;
+    id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+    id<MTLAccelerationStructureCommandEncoder> e = [cb accelerationStructureCommandEncoder];
+    [e buildAccelerationStructure:as descriptor:d scratchBuffer:scratch scratchBufferOffset:0];
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) return false;
+    scene_ = as;
+    return true;
+}
+
+bool Baker::Bake(const std::vector<std::pair<Mesh*, uint32_t>>& batch, const Settings& how, Stats& stats) {
+    if (!scene_) return false;
+    // the points: each triangle's grid, pulled a hair inside so a point on an edge is on the triangle (the kernel then
+    // keeps them kInset from the edges)
+    std::vector<Point> pts;
+    for (auto& [m, first] : batch) {
+        const size_t n = m->xyz.size() / 9;
+        m->grid.resize(n);
+        for (size_t i = 0; i < n; i++) {
+            const float* q = &m->xyz[i * 9];
+            const uint32_t side = Turned(*m, q) ? 0x80000000u : 0u;
+            stats.against_winding += side != 0, stats.triangles++;
+            const uint32_t k = GridOf(q, how);
+            m->grid[i] = uint8_t(k);
+            for (uint32_t r = 0; r <= k; r++)
+                for (uint32_t c = 0; c <= k - r; c++) {
+                    constexpr float kIn = 0.999f, kMid = 1.0f / 3;
+                    pts.push_back({(first + uint32_t(i)) | side, kMid + (float(r) / k - kMid) * kIn, kMid + (float(c) / k - kMid) * kIn});
+                }
+        }
+        stats.meshes++, stats.props += m->object != 0;
+    }
+    if (pts.empty()) return true;
+    id<MTLBuffer> pb = [dev_ newBufferWithBytes:pts.data() length:pts.size() * sizeof(Point) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> ob = [dev_ newBufferWithLength:pts.size() * 4 options:MTLResourceStorageModeShared];
+    if (!pb || !ob) return false;
+    const struct {
+        uint32_t rays;
+        float radius, eps, layer, layer_cos, inset;
+    } params{how.rays, kRadius, kEps, kLayer, kLayerCos, kInset};
+    const size_t per = size_t(std::max<uint64_t>(1, kRaysPerBuffer / how.rays));
+    for (size_t at = 0; at < pts.size(); at += per) {
+        const size_t n = std::min(per, pts.size() - at);
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            [e setComputePipelineState:pso_];
+            [e setBuffer:pb offset:at * sizeof(Point) atIndex:0];
+            [e setBuffer:verts_ offset:0 atIndex:1];
+            [e setBuffer:ob offset:at * 4 atIndex:2];
+            [e setBytes:&params length:sizeof params atIndex:3];
+            [e setAccelerationStructure:scene_ atBufferIndex:4];
+            [e setBuffer:sides_ offset:0 atIndex:5];
+            [e useResource:verts_ usage:MTLResourceUsageRead];
+            [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(pso_.threadExecutionWidth, 1, 1)];
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) return false;
+        }
+        if (how.pause_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(how.pause_us));
+    }
+    stats.points += pts.size();
+    float* v = static_cast<float*>(ob.contents);
+    size_t at = 0;
+    std::vector<std::pair<size_t, float>> filled;
+    for (auto& [m, first] : batch) {
+        m->values.clear();
+        for (uint8_t& grid : m->grid) {
+            const int k = grid;
+            float* t = v + at;
+            at += ValuesOf(uint32_t(k));
+            stats.buried += FillBuried(t, k, filled);
+            int step = 1;
+            if (how.keep_rms > 0)
+                for (uint32_t n : kSteps) {  // fewest first
+                    if (int(n) >= k) break;
+                    if (k % int(n) == 0 && Fits(t, k, k / int(n), how)) {
+                        step = k / int(n);
+                        break;
+                    }
+                }
+            const int n = k / step;
+            grid = uint8_t(n);
+            for (int r = 0; r <= n; r++)
+                for (int c = 0; c <= n - r; c++)
+                    m->values.push_back(uint8_t(std::lround(std::clamp(t[Index(k, r * step, c * step)], 0.0f, 1.0f) * 255.0f)));
+        }
+        stats.values += m->values.size();
+    }
+    return true;
+}
+
+}  // namespace gpu::ao::core

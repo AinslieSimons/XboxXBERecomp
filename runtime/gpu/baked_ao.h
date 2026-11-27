@@ -35,6 +35,10 @@ inline std::atomic<uint64_t> g_hide[8]{};
 // (3 rows of 4), the same bits every time for one id. Such a draw takes the baked occlusion and casts into it: its
 // triangles join the scene in world places, and the world's meshes beside it are baked again
 inline uint32_t (*g_prop)(const State&, uint64_t mesh, float world[12]) = nullptr;
+// the scene drawn was baked whole beforehand (tools/aobake). g_prop may then answer at a mesh's first sight in a place,
+// with kProvisional set in the id: such a draw takes the occlusion if the bake knows the prop, and is left alone if not
+inline std::atomic<bool> g_whole{false};
+constexpr uint32_t kProvisional = 0x80000000u;
 // the draw being executed: its entry from Lookup (0 none), set by the render thread around the backend's Draw
 inline uint32_t g_draw = 0;
 
