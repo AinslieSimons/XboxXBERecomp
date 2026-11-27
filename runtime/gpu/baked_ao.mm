@@ -298,7 +298,10 @@ bool Start() {
     }
     s.tri = [s.dev newBufferWithLength:kTriCapacity * 8 options:MTLResourceStorageModeShared];
     s.val = [s.dev newBufferWithLength:kValCapacity options:MTLResourceStorageModeShared];
-    if (!s.tri || !s.val) return false;
+    if (!s.tri || !s.val) {
+        LOGR("baked ao: no memory for the occlusion's buffers (%zu MB)", (kTriCapacity * 8 + kValCapacity) >> 20);
+        return false;
+    }
     std::thread(Worker).detach();
     return true;
 }

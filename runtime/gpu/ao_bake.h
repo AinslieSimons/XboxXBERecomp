@@ -20,7 +20,10 @@ namespace gpu::ao::core {
 // otherwise darken each other a flat grey. Points keep kInset from their triangle's edges
 constexpr float kRadius = 8.0f, kEps = 0.02f, kLayer = 0.25f, kLayerCos = 0.95f, kInset = 0.05f;
 constexpr uint32_t kFormat = 9;  // the files' record layout and the bake's method
-constexpr size_t kTriCapacity = size_t(4) << 20, kValCapacity = size_t(128) << 20;  // the renderer's buffers
+// the renderer's buffers, sized for a whole city baked finely: 128 MB for the triangles and 1.5 GB for their values,
+// set aside only once a scene is drawn with the occlusion on (a machine short of memory leaves it off). The pixel shader
+// reads a draw's first triangle as a float: whole up to 16M
+constexpr size_t kTriCapacity = size_t(16) << 20, kValCapacity = size_t(1536) << 20;
 // one prop placed again: every corner within so far
 constexpr float kSame = 0.1f;
 // a file's first eight bytes: the renderer's own bakes as it goes, and a scene baked whole beforehand
