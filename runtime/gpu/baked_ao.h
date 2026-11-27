@@ -20,9 +20,14 @@ namespace ao {
 // the title's: whether a draw is static world geometry in world coordinates (may set g_scene)
 inline bool (*g_eligible)(const State&) = nullptr;
 // the title's, for an eligible draw: which side of its triangles is the outside. +1 the side cross(b - a, c - a) points to
-// (a, b, c as the draw lists a triangle's corners), -1 the other, 0 not known (drawn from both sides): then the side the
-// viewer is on when it is first drawn, with viewer set here
+// (a, b, c as the draw lists a triangle's corners), -1 the other, 0 not known (drawn from both sides): then both sides
+// are baked, and a pixel takes the one it shows. viewer: set here to where the draw is seen from
 inline int (*g_facing)(const State&, float viewer[3]) = nullptr;
+// the title's, for a draw baked on both sides: whether a triangle seen from the side cross(b - a, c - a) points to winds
+// clockwise on screen (the draw's corners in its own space, as the vertex program gets them)
+inline bool (*g_cross_clockwise)(const State&) = nullptr;
+// Lookup's answer: the draw's first entry plus one in the low bits, and for one baked on both sides
+constexpr uint32_t kBothSides = 0x80000000u, kCrossClockwise = 0x40000000u, kEntry = 0x3FFFFFFFu;
 inline std::atomic<uint32_t> g_scene{0};     // the scene being drawn, 0 none
 inline std::atomic<float> g_strength{0.0f};  // 0 off, 1 the occlusion as baked
 // a debug view of the eligible draws, in place of their colour: 0 none, 1 the occlusion alone, 2 their vertex colour
@@ -42,7 +47,8 @@ constexpr uint32_t kProvisional = 0x80000000u;
 // the draw being executed: its entry from Lookup (0 none), set by the render thread around the backend's Draw
 inline uint32_t g_draw = 0;
 
-// on the thread that issues draws, before they are queued: the draw's first triangle in Triangles() plus one, 0 none
+// on the thread that issues draws, before they are queued: the draw's first entry in Triangles() plus one (kEntry) with
+// the bits above, 0 none
 uint32_t Lookup(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices);
 
 }  // namespace ao
@@ -51,7 +57,8 @@ uint32_t Lookup(const State& s, uint32_t prim, uint32_t start, uint32_t count, c
 #ifdef __OBJC__
 #import <Metal/Metal.h>
 namespace gpu::ao {
-// per triangle (uint2): its first value in Values() and its grid size n, (n + 1)(n + 2) / 2 values in rows of n + 1 - i
+// per triangle (uint2): its first value in Values() and its grid size n, (n + 1)(n + 2) / 2 values in rows of n + 1 - i.
+// A draw baked on both sides has two for each triangle: the side cross() points to, then the other
 id<MTLBuffer> Triangles();
 id<MTLBuffer> Values();  // uchar, 255 open
 }  // namespace gpu::ao

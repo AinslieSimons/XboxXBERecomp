@@ -550,13 +550,16 @@ const char* kPsBakedAo = R"(
 // the weights of a triangle's corners in the bake's order (gpu/vertex.cpp ListIndices) from the GPU's barycentrics. In a
 // strip drawn as one (aoc.z), Apple GPUs give an odd triangle's as strip vertices i, i + 2, i + 1 (measured on an M4
 // Pro, 2026-11-26, plain and indexed strips), where the list has it as i + 1, i, i + 2
-float3 bakedao_weights(uint prim, float3 b) { return aoc.z != 0 && (prim & 1u) != 0 ? b.zxy : b; }
+float3 bakedao_weights(uint prim, float3 b) { return (uint(aoc.z) & 1u) != 0 && (prim & 1u) != 0 ? b.zxy : b; }
 float bakedao_one(const device uchar* val, uint first, uint n, uint r, uint c) {
     c = min(c, n - r);
     return float(val[first + r * (n + 1) - r * (r - 1) / 2 + c]);
 }
-float bakedao_at(uint prim, float3 bary, const device uint2* tri, const device uchar* val) {
-    uint2 t = tri[uint(aoc.x) + prim];
+float bakedao_at(uint prim, float3 bary, bool front, const device uint2* tri, const device uchar* val) {
+    // baked on both sides (aoc.z 2): two entries a triangle, and the pixel takes the side it shows
+    const uint how = uint(aoc.z);
+    const uint entry = (how & 2u) != 0 ? 2u * prim + (front == ((how & 4u) != 0) ? 0u : 1u) : prim;
+    uint2 t = tri[uint(aoc.x) + entry];
     uint n = max(t.y, 1u);
     float3 w = max(bakedao_weights(prim, bary), 0.0);  // an edge pixel's place can fall outside its triangle (MSAA)
     w /= max(w.x + w.y + w.z, 1e-6);
@@ -1309,7 +1312,7 @@ std::string PixelHlsl(const PixelKey& k) {
     if (k.programmable) s += "    if (misc.w == 0) v1 = float4(0, 0, 0, 1);\n";
     s += "    float4 fogin = float4(fogcolor.rgb, saturate(i.fogamt));\n";
     std::string body;
-    if (k.ao) body += "float aov = bakedao_at(bakedao_prim, bakedao_bary, bakedao_tri, bakedao_val);\n";
+    if (k.ao) body += "float aov = bakedao_at(bakedao_prim, bakedao_bary, front, bakedao_tri, bakedao_val);\n";
     if (k.ao) body += "float3 aovertex = v0.rgb;\n";  // as the vertex program gave it, for its debug view
     // first, while every pixel of a quad is still there for its derivatives
     if (k.self == 3) body += "float selflit = selflamps(lamps_maps, lamps_rows, selfsmp, i.pos.xy, i.wlin);\n";

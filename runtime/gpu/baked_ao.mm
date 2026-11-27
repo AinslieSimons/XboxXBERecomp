@@ -104,6 +104,9 @@ Meshes Load(uint32_t scene, size_t& records) {
         std::filesystem::remove(FileOf(scene), ec);
         out.clear(), records = 0;
     }
+    // drawn from both sides and baked on one (an older bake): as new, to be baked on both
+    for (auto& [content, m] : out)
+        if (!m.facing && !core::TwoSided(m)) m.grid.assign(core::TrianglesOf(m), 0), m.values.clear(), m.baked_with = 0;
     return out;
 }
 
@@ -118,9 +121,13 @@ bool Upload(Store& s, Mesh& m) {
     if (!n || m.values.empty() || s.tri_at + n > kTriCapacity || s.val_at + m.values.size() > kValCapacity) return false;
     uint32_t* t = static_cast<uint32_t*>(s.tri.contents) + s.tri_at * 2;
     uint32_t off = uint32_t(s.val_at);
+    const bool two = core::TwoSided(m);
+    const size_t tris = core::TrianglesOf(m);
     for (size_t i = 0; i < n; i++) {
-        t[i * 2] = off;
-        t[i * 2 + 1] = m.grid[i];
+        // two sides: a triangle's two entries beside each other (the grids are all of one side, then all of the other)
+        const size_t e = two ? 2 * (i % tris) + i / tris : i;
+        t[e * 2] = off;
+        t[e * 2 + 1] = m.grid[i];
         off += uint32_t(ValuesOf(m.grid[i]));
     }
     std::memcpy(static_cast<uint8_t*>(s.val.contents) + s.val_at, m.values.data(), m.values.size());
@@ -165,12 +172,12 @@ void Worker() {
             s.meshes = std::move(loaded);
             size_t stale = 0;
             for (auto& [content, m] : s.meshes) {
-                s.total_tris += m.grid.size();
+                s.total_tris += core::TrianglesOf(m);
                 if (m.object) s.props.emplace(m.object, content);
             }
             // baked against a fifth fewer triangles than the scene has now: again, keeping the old values meanwhile
             for (auto& [content, m] : s.meshes)
-                if (uint64_t(m.baked_with) * 5 < uint64_t(s.total_tris) * 4) s.pending.push_back(content), s.pending_tris += m.grid.size(), stale++;
+                if (uint64_t(m.baked_with) * 5 < uint64_t(s.total_tris) * 4) s.pending.push_back(content), s.pending_tris += core::TrianglesOf(m), stale++;
             s.oldest = Clock::now();
             s.ready = want;
             s.gen++;
@@ -198,7 +205,7 @@ void Worker() {
         for (auto& [content, m] : s.meshes) {
             first[content] = uint32_t(all.size() / 9);
             all.insert(all.end(), m.xyz.begin(), m.xyz.end());
-            for (size_t i = 0; i + 9 <= m.xyz.size(); i += 9) sides.push_back(!m.facing ? 0 : core::Turned(m, &m.xyz[i]) ? -1 : 1);
+            sides.insert(sides.end(), core::TrianglesOf(m), int8_t(!m.facing ? 0 : core::Turned(m) ? -1 : 1));
         }
         std::vector<std::pair<uint64_t, Mesh>> work;
         for (uint64_t content : s.pending) {
@@ -274,7 +281,7 @@ bool LoadWhole(Store& s, uint32_t scene) {
     s.said = Clock::now();
     size_t left_out = 0;
     for (auto& [content, m] : s.meshes) {
-        s.total_tris += m.grid.size();
+        s.total_tris += core::TrianglesOf(m);
         if (!Upload(s, m)) left_out++;
         if (m.object) s.props.emplace(m.object, content);
     }
@@ -317,6 +324,8 @@ struct Draw {
     uint64_t content = 0;
     uint32_t gpu = 0, gen = 0;
     uint8_t state = 0;  // 0 not read, 1 waiting for its bake, 2 ready, 3 never
+    bool two = false;       // baked on both sides
+    bool mirrored = false;  // placed mirrored, which turns the side its winding shows
 };
 
 // A check of g_facing's answers, said now and then: flat ground faces up, so of the near flat triangles with an answer,
@@ -399,7 +408,13 @@ uint32_t Lookup(const State& s, uint32_t prim, uint32_t start, uint32_t count, c
         }
     }
     Draw& d = draws[key];
-    if (d.state == 2) return d.gpu;
+    // a ready draw's answer. For both sides, which of them its winding shows goes by the draw's camera, so asked each time
+    auto answer = [&]() -> uint32_t {
+        if (!d.two) return d.gpu;
+        const bool clockwise = g_cross_clockwise && g_cross_clockwise(s);
+        return d.gpu | kBothSides | (clockwise != d.mirrored ? kCrossClockwise : 0u);
+    };
+    if (d.state == 2) return answer();
     if (d.state == 3) return 0;
     const uint32_t gen = st.gen.load(std::memory_order_acquire);
     if (d.state == 1 && d.gen == gen) return 0;
@@ -421,6 +436,9 @@ uint32_t Lookup(const State& s, uint32_t prim, uint32_t start, uint32_t count, c
         }
         d.content = Hash(xyz.data(), xyz.size() * 4);
     }
+    if (prop)
+        d.mirrored = world[0] * (world[5] * world[10] - world[6] * world[9]) - world[1] * (world[4] * world[10] - world[6] * world[8]) +
+                         world[2] * (world[4] * world[9] - world[5] * world[8]) < 0;
     std::lock_guard lock(st.mu);
     if (st.scene != scene) return 0;
     d.gen = gen;
@@ -459,9 +477,7 @@ uint32_t Lookup(const State& s, uint32_t prim, uint32_t start, uint32_t count, c
             // turns the side
             const float v[3] = {viewer[0], viewer[1], viewer[2]};
             for (int r = 0; r < 3; r++) viewer[r] = world[r * 4] * v[0] + world[r * 4 + 1] * v[1] + world[r * 4 + 2] * v[2] + world[r * 4 + 3];
-            const float det = world[0] * (world[5] * world[10] - world[6] * world[9]) - world[1] * (world[4] * world[10] - world[6] * world[8]) +
-                              world[2] * (world[4] * world[9] - world[5] * world[8]);
-            if (det < 0) m.facing = -m.facing;
+            if (d.mirrored) m.facing = -m.facing;
         }
         std::memcpy(m.eye, viewer, sizeof m.eye);
         if (!prop) CheckFacing(m.xyz, m.facing, held);
@@ -503,8 +519,9 @@ uint32_t Lookup(const State& s, uint32_t prim, uint32_t start, uint32_t count, c
     }
     d.state = 2;
     d.gpu = it->second.gpu;
+    d.two = core::TwoSided(it->second);
     if (whole) st.found++;
-    return d.gpu;
+    return answer();
 }
 
 }  // namespace gpu::ao

@@ -168,13 +168,7 @@ void Bounds(Mesh& m) {
     for (size_t i = 0; i < m.xyz.size(); i++) m.lo[i % 3] = std::min(m.lo[i % 3], m.xyz[i]), m.hi[i % 3] = std::max(m.hi[i % 3], m.xyz[i]);
 }
 
-bool Turned(const Mesh& m, const float* q, bool by_facing) {
-    if (m.facing && by_facing) return m.facing < 0;
-    const float e1[3] = {q[3] - q[0], q[4] - q[1], q[5] - q[2]}, e2[3] = {q[6] - q[0], q[7] - q[1], q[8] - q[2]};
-    const float nx = e1[1] * e2[2] - e1[2] * e2[1], ny = e1[2] * e2[0] - e1[0] * e2[2], nz = e1[0] * e2[1] - e1[1] * e2[0];
-    const float to[3] = {m.eye[0] - (q[0] + q[3] + q[6]) / 3, m.eye[1] - (q[1] + q[4] + q[7]) / 3, m.eye[2] - (q[2] + q[5] + q[8]) / 3};
-    return nx * to[0] + ny * to[1] + nz * to[2] < 0;
-}
+bool Turned(const Mesh& m) { return m.facing < 0; }
 
 bool SameCorners(const std::vector<float>& a, const std::vector<float>& b) {
     if (a.size() != b.size()) return false;
@@ -198,10 +192,12 @@ bool Read(const std::filesystem::path& path, const char magic[8], uint64_t& made
         uint32_t head[3];  // triangles, baked with, values
         const size_t got = std::fread(&content, 1, 8, f);
         if (!got && std::feof(f) && whole) *whole = true;
-        if (got != 8 || std::fread(head, 12, 1, f) != 1 || head[0] > (1u << 22) || head[2] > (1u << 28)) break;
+        if (got != 8 || std::fread(head, 12, 1, f) != 1) break;
+        const uint32_t tris = head[0] & ~kTwoSides, grids = head[0] & kTwoSides ? 2 * tris : tris;
+        if (tris > (1u << 22) || head[2] > (1u << 28)) break;
         Mesh m;
-        m.xyz.resize(size_t(head[0]) * 9);
-        m.grid.resize(head[0]);
+        m.xyz.resize(size_t(tris) * 9);
+        m.grid.resize(grids);
         m.values.resize(head[2]);
         if (std::fread(m.xyz.data(), 4, m.xyz.size(), f) != m.xyz.size() || std::fread(m.grid.data(), 1, m.grid.size(), f) != m.grid.size() ||
             std::fread(m.values.data(), 1, m.values.size(), f) != m.values.size())
@@ -232,11 +228,12 @@ void Write(const std::filesystem::path& path, const char magic[8], uint64_t made
     std::vector<uint8_t> none;
     for (auto& [content, m] : meshes) {
         const uint32_t tris = uint32_t(m->xyz.size() / 9);
-        const uint32_t head[3] = {tris, m->baked_with, uint32_t(m->values.size())};
+        const bool two = TwoSided(*m);
+        const uint32_t head[3] = {tris | (two ? kTwoSides : 0u), m->baked_with, uint32_t(m->values.size())};
         std::fwrite(&content, 8, 1, f);
         std::fwrite(head, 12, 1, f);
         std::fwrite(m->xyz.data(), 4, m->xyz.size(), f);
-        if (m->grid.size() == tris) std::fwrite(m->grid.data(), 1, tris, f);
+        if (two || m->grid.size() == tris) std::fwrite(m->grid.data(), 1, m->grid.size(), f);
         else {  // not baked
             none.assign(tris, 0);
             std::fwrite(none.data(), 1, tris, f);
@@ -294,14 +291,16 @@ bool Baker::Bake(const std::vector<std::pair<Mesh*, uint32_t>>& batch, const Set
     // keeps them kInset from the edges)
     std::vector<Point> pts;
     for (auto& [m, first] : batch) {
-        const size_t n = m->xyz.size() / 9;
-        m->grid.resize(n);
-        for (size_t i = 0; i < n; i++) {
+        const size_t n = TrianglesOf(*m), sides = m->facing ? 1 : 2;
+        m->grid.resize(n * sides);
+        for (size_t g = 0; g < n * sides; g++) {
+            const size_t i = g % n;
             const float* q = &m->xyz[i * 9];
-            const uint32_t side = Turned(*m, q) ? 0x80000000u : 0u;
+            // both sides: the first of the grids on the side cross() points to, the second on the other
+            const uint32_t side = (sides == 2 ? g >= n : Turned(*m)) ? 0x80000000u : 0u;
             stats.against_winding += side != 0, stats.triangles++;
             const uint32_t k = GridOf(q, how);
-            m->grid[i] = uint8_t(k);
+            m->grid[g] = uint8_t(k);
             for (uint32_t r = 0; r <= k; r++)
                 for (uint32_t c = 0; c <= k - r; c++) {
                     constexpr float kIn = 0.999f, kMid = 1.0f / 3;

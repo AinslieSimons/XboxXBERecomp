@@ -26,15 +26,19 @@ constexpr uint32_t kFormat = 9;  // the files' record layout and the bake's meth
 constexpr size_t kTriCapacity = size_t(16) << 20, kValCapacity = size_t(1536) << 20;
 // one prop placed again: every corner within so far
 constexpr float kSame = 0.1f;
+// in a record's triangle count: its grids are of both sides (Mesh::grid)
+constexpr uint32_t kTwoSides = 0x80000000u;
 // a file's first eight bytes: the renderer's own bakes as it goes, and a scene baked whole beforehand
 constexpr char kMagicLive[8] = {'X', 'B', 'E', 'A', 'O', 'B', 'K', '1'};
 constexpr char kMagicWhole[8] = {'X', 'B', 'E', 'A', 'O', 'P', 'B', '1'};
 
 struct Mesh {
     std::vector<float> xyz;  // 9 a triangle, as the draw lists them
-    std::vector<uint8_t> grid, values;  // each triangle's n; a value a point, empty until baked
+    // each triangle's n, and a value a point, empty until baked. A mesh drawn from both sides (facing 0) has two of each
+    // for a triangle: all of the side cross(b - a, c - a) points to, then all of the other
+    std::vector<uint8_t> grid, values;
     float eye[3] = {};        // the viewer when first drawn
-    int32_t facing = 0;       // +1 outward along cross(b - a, c - a), -1 against it, 0 not known: the side facing eye
+    int32_t facing = 0;       // +1 outward along cross(b - a, c - a), -1 against it, 0 not known: drawn from both sides
     uint32_t baked_with = 0;  // the scene's triangles when baked
     uint32_t gpu = 0;         // the renderer's: first triangle in its buffers plus one, 0 not there
     uint32_t val_at = 0;      // its first value there, while gpu
@@ -44,9 +48,11 @@ struct Mesh {
 using Meshes = std::unordered_map<uint64_t, Mesh>;  // by the hash of the world space triangles
 
 inline size_t ValuesOf(uint32_t n) { return size_t(n + 1) * (n + 2) / 2; }
+inline size_t TrianglesOf(const Mesh& m) { return m.xyz.size() / 9; }
+inline bool TwoSided(const Mesh& m) { return !m.grid.empty() && m.grid.size() == 2 * TrianglesOf(m); }
 void Bounds(Mesh& m);
-// whether a triangle's outside is against cross(b - a, c - a); by_facing false ignores facing (testing)
-bool Turned(const Mesh& m, const float* corners, bool by_facing = true);
+// whether a one sided triangle's outside is against cross(b - a, c - a)
+bool Turned(const Mesh& m);
 // a prop of this object with every corner within kSame
 bool SameCorners(const std::vector<float>& a, const std::vector<float>& b);
 

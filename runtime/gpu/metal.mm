@@ -3250,8 +3250,11 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         }
         SqueezeBeyond(s, c.hud);
         if (baked) {
-            // aoc.z: a strip drawn as one, whose odd triangles' barycentrics the shader reorders (shaders.cpp bakedao_weights)
-            c.aoc[0] = float(ao::g_draw - 1), c.aoc[1] = std::min(ao_strength, 1.0f), c.aoc[2] = a.strip ? 1.0f : 0.0f, c.aoc[3] = float(ao_view);
+            // aoc.z (shaders.cpp kPsBakedAo): 1 a strip drawn as one, whose odd triangles' barycentrics the shader reorders;
+            // 2 baked on both sides; 4 a pixel facing front shows the side the corners' cross() points to
+            const bool front_is_cross = ((ao::g_draw & ao::kCrossClockwise) != 0) != (k.ccw && !p->points);
+            const uint32_t how = (a.strip ? 1u : 0u) | (ao::g_draw & ao::kBothSides ? 2u : 0u) | (front_is_cross ? 4u : 0u);
+            c.aoc[0] = float((ao::g_draw & ao::kEntry) - 1), c.aoc[1] = std::min(ao_strength, 1.0f), c.aoc[2] = float(how), c.aoc[3] = float(ao_view);
         }
         if (traced) {
             // the filter's place in the scene from console pixels, here from the target's own (as the scissor below scales)
