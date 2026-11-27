@@ -34,6 +34,10 @@ inline std::atomic<uint64_t> g_hide[8]{};
 // stored grid, for an answer free of the grid's spacing. No smoothing: the noise is the rays' own. A draw takes part once
 // its grid is baked, as ever
 inline std::atomic<uint32_t> g_pixel_rays{0};
+// g_view 13 (testing, with g_pixel_rays above 0): each pixel's triangle by the direction the bake takes as outward, as
+// colour (outward * 0.5 + 0.5: up light green, +x pink, +z lilac)
+// asks the title to log the camera of the next city draw it sees, to rebuild the view from the bake's file
+inline std::atomic<bool> g_want_camera{false};
 // the draw being executed: its entry from Lookup (0 none), set by the render thread around the backend's Draw
 inline uint32_t g_draw = 0;
 

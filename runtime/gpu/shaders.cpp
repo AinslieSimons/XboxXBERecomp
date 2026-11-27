@@ -570,6 +570,11 @@ float bakedao_at(uint prim, float3 bary, const device uint2* tri, const device u
 // layer rule (gpu/baked_ao.mm: kRadius 8, kEps 0.02, kLayer 0.25, kLayerCos 0.95). The directions turn from pixel to
 // pixel by interleaved gradient noise, the same each frame
 const char* kPsAoRays = R"(
+float3 bakedao_outward(uint prim, const device float* corners) {
+    const device float* t = corners + (uint(aoc.x) + prim) * 10;
+    float3 A = float3(t[0], t[1], t[2]), n = cross(float3(t[3], t[4], t[5]) - A, float3(t[6], t[7], t[8]) - A);
+    return n * (t[9] / max(length(n), 1e-9));
+}
 float bakedao_rays(uint prim, float3 bary, float2 px, raytracing::primitive_acceleration_structure as, const device packed_float3* v, const device float* corners) {
     const device float* t = corners + (uint(aoc.x) + prim) * 10;
     float3 A = float3(t[0], t[1], t[2]), B = float3(t[3], t[4], t[5]), C = float3(t[6], t[7], t[8]);
@@ -1446,6 +1451,7 @@ std::string PixelHlsl(const PixelKey& k) {
     }
     if (k.ao) body += "if (aoc.w == 1) outc = float4(aov, aov, aov, 1);\n";  // ao::g_view 1: the occlusion alone
     if (k.ao) body += "if (aoc.w == 2) outc = float4(aovertex, 1);\n";    // 2: the vertex colour alone
+    if (k.ao == 2) body += "if (aoc.w == 13) outc = float4(bakedao_outward(bakedao_prim, aorays_corners) * 0.5 + 0.5, 1);\n";
     if (k.ao && k.programmable) {
         for (int i = 0; i < 4; i++) body += F("if (aoc.w == %d) outc.rgb = aotex%d;\n", 3 + i, i);  // 3 to 6: a texture stage alone
         body += "if (aoc.w == 7) outc.rgb = i.d0.aaa;\n";  // 7: the vertex alpha, which can blend the layers
