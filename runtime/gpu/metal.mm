@@ -3045,11 +3045,6 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
             return;
         }
         if (baked) pk.ao = 1;
-        // rays from each pixel in place of the stored grid (testing), once the scene's structure is there
-        const uint32_t ao_rays = std::min(ao::g_pixel_rays.load(std::memory_order_relaxed), 128u);
-        id<MTLAccelerationStructure> ao_scene = nil;
-        id<MTLBuffer> ao_verts = nil;
-        if (baked && ao_rays && trace_ok_ && ao::Live(&ao_scene, &ao_verts)) pk.ao = 2;
         // ao::g_view 12 (testing): each kind of 3D draw in a flat colour of its own, named in the log, to find what
         // draws a thing on screen. A kind is the vertex program and the state that tells its draws apart
         int pick = 0;
@@ -3257,7 +3252,6 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         if (baked) {
             // aoc.z: a strip drawn as one, whose odd triangles' barycentrics the shader reorders (shaders.cpp bakedao_weights)
             c.aoc[0] = float(ao::g_draw - 1), c.aoc[1] = std::min(ao_strength, 1.0f), c.aoc[2] = a.strip ? 1.0f : 0.0f, c.aoc[3] = float(ao_view);
-            c.aor[0] = float(ao_rays);
         }
         if (traced) {
             // the filter's place in the scene from console pixels, here from the target's own (as the scissor below scales)
@@ -3323,11 +3317,6 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         if (baked) {
             [enc_ setFragmentBuffer:ao::Triangles() offset:0 atIndex:3];
             [enc_ setFragmentBuffer:ao::Values() offset:0 atIndex:4];
-        }
-        if (pk.ao == 2) {
-            [enc_ setFragmentAccelerationStructure:ao_scene atBufferIndex:6];
-            [enc_ setFragmentBuffer:ao_verts offset:0 atIndex:7];
-            [enc_ setFragmentBuffer:ao::Corners() offset:0 atIndex:8];
         }
         if (pk.sun) {
             if (!sun_sampler_) {

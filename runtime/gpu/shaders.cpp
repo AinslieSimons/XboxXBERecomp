@@ -68,7 +68,6 @@ const char* kCommonTail = R"(    float4 spread[4];
     float4 zclip;  // the depth clip planes
     float4 trace[8];  // kTexTraced
     float4 aoc;  // PixelKey::ao
-    float4 aor;  // PixelKey::ao 2
     float4 tbox[8];  // kTexTraced: the draw's own boxes
     float4 selfp[3];  // PixelKey::self
     float4 selfm[4];
@@ -568,71 +567,6 @@ float bakedao_at(uint prim, float3 bary, const device uint2* tri, const device u
     else if (a + b <= 1) v = bakedao_one(val, t.x, n, r, c) * (1 - a - b) + bakedao_one(val, t.x, n, r + 1, c) * a + bakedao_one(val, t.x, n, r, c + 1) * b;
     else v = bakedao_one(val, t.x, n, r + 1, c + 1) * (a + b - 1) + bakedao_one(val, t.x, n, r + 1, c) * (1 - b) + bakedao_one(val, t.x, n, r, c + 1) * (1 - a);
     return mix(1.0, v / 255.0, aoc.y);
-}
-)";
-
-// PixelKey::ao 2 (gpu/baked_ao.h g_pixel_rays): aor.x cosine weighted rays from the pixel itself, with the bake's reach and
-// layer rule (gpu/baked_ao.mm: kRadius 8, kEps 0.02, kLayer 0.25, kLayerCos 0.95). The directions turn from pixel to
-// pixel by interleaved gradient noise, the same each frame
-const char* kPsAoRays = R"(
-// g_view 14: the pixel's place as the occlusion takes it, as lines a metre apart on each axis; unbroken across triangles
-// only when the weights are in the corners' order
-float3 bakedao_place(uint prim, float3 bary, const device float* corners) {
-    const device float* t = corners + (uint(aoc.x) + prim) * 10;
-    float3 b = bakedao_weights(prim, bary);
-    float3 p = float3(t[0], t[1], t[2]) * b.x + float3(t[3], t[4], t[5]) * b.y + float3(t[6], t[7], t[8]) * b.z;
-    return step(float3(0.1), fract(p));
-}
-float3 bakedao_outward(uint prim, const device float* corners) {
-    const device float* t = corners + (uint(aoc.x) + prim) * 10;
-    float3 A = float3(t[0], t[1], t[2]), n = cross(float3(t[3], t[4], t[5]) - A, float3(t[6], t[7], t[8]) - A);
-    return n * (t[9] / max(length(n), 1e-9));
-}
-float bakedao_rays(uint prim, float3 bary, float2 px, raytracing::primitive_acceleration_structure as, const device packed_float3* v, const device float* corners) {
-    const device float* t = corners + (uint(aoc.x) + prim) * 10;
-    float3 A = float3(t[0], t[1], t[2]), B = float3(t[3], t[4], t[5]), C = float3(t[6], t[7], t[8]);
-    float3 b = bakedao_weights(prim, bary);
-    float3 n = cross(B - A, C - A);
-    float l = length(n);
-    if (l < 1e-9) return 1.0;
-    n = n * (t[9] / l);
-    const float radius = 8.0, eps = 0.02, layer = 0.25, layer_cos = 0.95;
-    // the bake's inset (gpu/baked_ao.mm inset_weights, kInset 0.05): 5 cm in from each edge, which also brings back a
-    // place MSAA put outside the triangle
-    float area2 = length(cross(B - A, C - A));
-    float3 m = min(0.05 * float3(length(C - B), length(A - C), length(B - A)) / max(area2, 1e-9), 0.3);
-    float3 over = max(b - m, 0.0);
-    b = m + over * ((1.0 - (m.x + m.y + m.z)) / max(over.x + over.y + over.z, 1e-9));
-    float3 o = A * b.x + B * b.y + C * b.z;
-    float3 u = normalize(abs(n.x) > 0.5 ? float3(n.y, -n.x, 0) : float3(0, n.z, -n.y)), w = cross(n, u);
-    float j1 = fract(52.9829189 * fract(dot(floor(px), float2(0.06711056, 0.00583715))));
-    float j2 = fract(52.9829189 * fract(dot(floor(px) + float2(47.0, 17.0), float2(0.06711056, 0.00583715))));
-    raytracing::intersection_params ip;
-    ip.set_triangle_cull_mode(raytracing::triangle_cull_mode::none);
-    raytracing::intersection_query<raytracing::triangle_data> q;
-    raytracing::ray r;
-    r.min_distance = eps;
-    r.max_distance = radius;
-    r.origin = o + n * eps;
-    uint rays = uint(aor.x);
-    float occluded = 0;
-    for (uint i = 0; i < rays; i++) {
-        float r1 = fract((float(i) + 0.5) / float(rays) + j1), r2 = fract(float(reverse_bits(i)) * 2.3283064365386963e-10 + j2);
-        float s = sqrt(r1), ph = 6.2831853 * r2;
-        r.direction = normalize(u * (s * cos(ph)) + w * (s * sin(ph)) + n * sqrt(max(0.0, 1.0 - r1)));
-        q.reset(r, as, ip);
-        while (q.next()) {
-            if (q.get_candidate_intersection_type() != raytracing::intersection_type::triangle) continue;
-            uint k = q.get_candidate_primitive_id() * 3;
-            float3 h = cross(float3(v[k + 1]) - float3(v[k]), float3(v[k + 2]) - float3(v[k]));
-            float hl = length(h);
-            float3 at = r.origin + r.direction * q.get_candidate_triangle_distance();
-            if (hl > 1e-9 && abs(dot(h / hl, n)) > layer_cos && abs(dot(at - o, n)) < layer) continue;
-            occluded += 1;
-            q.abort();
-        }
-    }
-    return mix(1.0, 1.0 - occluded / float(rays), aoc.y);
 }
 )";
 
@@ -1354,7 +1288,6 @@ std::string PixelHlsl(const PixelKey& k) {
             break;
         }
     if (k.ao) s += std::string("TexAo bakedao : register(t9);\n") + kPsBakedAo;
-    if (k.ao == 2) s += std::string("TexAoRays aorays : register(t10);\n") + kPsAoRays;
     if (k.sun) s += std::string("TexSun sunmaps : register(t25);\nSamplerComparisonState sunsmp : register(s5);\n") + kPsSun;
     // t24: past the traced scene's textures (from 8)
     if (k.self == 3) s += std::string("TexLamps lamps : register(t24);\nSamplerComparisonState selfsmp : register(s4);\n") + kPsSelfLamps;
@@ -1376,8 +1309,7 @@ std::string PixelHlsl(const PixelKey& k) {
     if (k.programmable) s += "    if (misc.w == 0) v1 = float4(0, 0, 0, 1);\n";
     s += "    float4 fogin = float4(fogcolor.rgb, saturate(i.fogamt));\n";
     std::string body;
-    if (k.ao == 1) body += "float aov = bakedao_at(bakedao_prim, bakedao_bary, bakedao_tri, bakedao_val);\n";
-    if (k.ao == 2) body += "float aov = bakedao_rays(bakedao_prim, bakedao_bary, i.pos.xy, aorays, aorays_verts, aorays_corners);\n";
+    if (k.ao) body += "float aov = bakedao_at(bakedao_prim, bakedao_bary, bakedao_tri, bakedao_val);\n";
     if (k.ao) body += "float3 aovertex = v0.rgb;\n";  // as the vertex program gave it, for its debug view
     // first, while every pixel of a quad is still there for its derivatives
     if (k.self == 3) body += "float selflit = selflamps(lamps_maps, lamps_rows, selfsmp, i.pos.xy, i.wlin);\n";
@@ -1470,8 +1402,6 @@ std::string PixelHlsl(const PixelKey& k) {
     }
     if (k.ao) body += "if (aoc.w == 1) outc = float4(aov, aov, aov, 1);\n";  // ao::g_view 1: the occlusion alone
     if (k.ao) body += "if (aoc.w == 2) outc = float4(aovertex, 1);\n";    // 2: the vertex colour alone
-    if (k.ao == 2) body += "if (aoc.w == 13) outc = float4(bakedao_outward(bakedao_prim, aorays_corners) * 0.5 + 0.5, 1);\n";
-    if (k.ao == 2) body += "if (aoc.w == 14) outc = float4(bakedao_place(bakedao_prim, bakedao_bary, aorays_corners), 1);\n";
     if (k.ao && k.programmable) {
         for (int i = 0; i < 4; i++) body += F("if (aoc.w == %d) outc.rgb = aotex%d;\n", 3 + i, i);  // 3 to 6: a texture stage alone
         body += "if (aoc.w == 7) outc.rgb = i.d0.aaa;\n";  // 7: the vertex alpha, which can blend the layers

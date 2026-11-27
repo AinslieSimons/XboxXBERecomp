@@ -158,7 +158,6 @@ struct DrawConstants {
     // barycentrics reordered (1, a strip drawn as one), the occlusion alone in place of the
     // colour (1, XBE_AO_DEBUG)
     float aoc[4];
-    float aor[4];  // PixelKey::ao 2: the rays a pixel
     // kTexTraced: up to four boxes of the draw's own (trace[7].w below 0: -trace[7].w of them), each lo.xyz hi.x then
     // hi.yz (MetalBackend's per draw cull)
     float tbox[8][4];

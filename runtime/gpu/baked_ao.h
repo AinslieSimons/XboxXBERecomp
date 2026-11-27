@@ -30,14 +30,6 @@ inline std::atomic<float> g_strength{0.0f};  // 0 off, 1 the occlusion as baked
 inline std::atomic<uint32_t> g_view{0};
 // g_view 8 leaves out blended 3D draws: all of them, or with any set only those of these vertex programs (microcode hashes)
 inline std::atomic<uint64_t> g_hide[8]{};
-// per pixel (testing): above 0, a baked draw's pixels trace this many rays each at the scene instead of reading the
-// stored grid, for an answer free of the grid's spacing. No smoothing: the noise is the rays' own. A draw takes part once
-// its grid is baked, as ever
-inline std::atomic<uint32_t> g_pixel_rays{0};
-// g_view 13 (testing, with g_pixel_rays above 0): each pixel's triangle by the direction the bake takes as outward, as
-// colour (outward * 0.5 + 0.5: up light green, +x pink, +z lilac)
-// asks the title to log the camera of the next city draw it sees, to rebuild the view from the bake's file
-inline std::atomic<bool> g_want_camera{false};
 // the draw being executed: its entry from Lookup (0 none), set by the render thread around the backend's Draw
 inline uint32_t g_draw = 0;
 
@@ -53,10 +45,5 @@ namespace gpu::ao {
 // per triangle (uint2): its first value in Values() and its grid size n, (n + 1)(n + 2) / 2 values in rows of n + 1 - i
 id<MTLBuffer> Triangles();
 id<MTLBuffer> Values();  // uchar, 255 open
-// for the rays of g_pixel_rays: per triangle of Triangles(), 10 floats, its corners and +1 or -1 for the side of
-// cross(b - a, c - a) that is outside
-id<MTLBuffer> Corners();
-// the scene as the last build had it: the structure and its triangles, 9 floats each; false while there is none
-bool Live(id<MTLAccelerationStructure>* as, id<MTLBuffer>* verts);
 }  // namespace gpu::ao
 #endif
