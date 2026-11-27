@@ -342,6 +342,17 @@ std::string PixelMsl(const std::string& hlsl) {
             pass += ", " + n + "_prim, " + n + "_bary, " + n + "_tri, " + n + "_val";
             continue;
         }
+        if (g.type == "TexAoRays") {  // PixelKey::ao 2: the scene's structure, its triangles and the draws' corners
+            traced = true;
+            const std::string n = g.name;
+            const std::string params = "raytracing::primitive_acceleration_structure " + n + ", const device packed_float3* " + n +
+                                       "_verts, const device float* " + n + "_corners";
+            extra += (extra.empty() ? "" : ", ") + params;
+            handles += ", raytracing::primitive_acceleration_structure " + n + " [[buffer(6)]], const device packed_float3* " + n +
+                       "_verts [[buffer(7)]], const device float* " + n + "_corners [[buffer(8)]]";
+            pass += ", " + n + ", " + n + "_verts, " + n + "_corners";
+            continue;
+        }
         if (g.type == "TexSun") {  // PixelKey::sun: the sun's maps, one slice a layer (gpu/sun_shadow.h)
             const std::string n = g.name, maps = "depth2d_array<float> " + n + "_maps";
             extra += (extra.empty() ? "" : ", ") + maps;

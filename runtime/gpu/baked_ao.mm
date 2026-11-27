@@ -82,7 +82,9 @@ struct Store {
     size_t pending_tris = 0, total_tris = 0;
     Clock::time_point oldest;
     id<MTLDevice> dev;
-    id<MTLBuffer> tri, val;
+    id<MTLBuffer> tri, val, corners;
+    id<MTLAccelerationStructure> live;  // the last scene built, for g_pixel_rays, with its triangles
+    id<MTLBuffer> live_verts;
     size_t tri_at = 0, val_at = 0;
     bool started = false;
 };
@@ -180,6 +182,15 @@ void Append(uint32_t scene, const std::vector<std::pair<uint64_t, const Mesh*>>&
     if (whole) fs::rename(tmp, path, ec);
 }
 
+// whether a triangle's outside is against cross(b - a, c - a)
+bool Turned(const Mesh& m, const float* q) {
+    if (m.facing && Facing() == kByWinding) return m.facing < 0;
+    const float e1[3] = {q[3] - q[0], q[4] - q[1], q[5] - q[2]}, e2[3] = {q[6] - q[0], q[7] - q[1], q[8] - q[2]};
+    const float nx = e1[1] * e2[2] - e1[2] * e2[1], ny = e1[2] * e2[0] - e1[0] * e2[2], nz = e1[0] * e2[1] - e1[1] * e2[0];
+    const float to[3] = {m.eye[0] - (q[0] + q[3] + q[6]) / 3, m.eye[1] - (q[1] + q[4] + q[7]) / 3, m.eye[2] - (q[2] + q[5] + q[8]) / 3};
+    return nx * to[0] + ny * to[1] + nz * to[2] < 0;
+}
+
 // into the buffers the pixel shaders read, with the store locked; false when they are full
 bool Upload(Store& s, Mesh& m) {
     if (m.gpu) return true;
@@ -191,6 +202,9 @@ bool Upload(Store& s, Mesh& m) {
         t[i * 2] = off;
         t[i * 2 + 1] = m.grid[i];
         off += uint32_t(ValuesOf(m.grid[i]));
+        float* c = static_cast<float*>(s.corners.contents) + (s.tri_at + i) * 10;
+        std::memcpy(c, &m.xyz[i * 9], 36);
+        c[9] = Turned(m, c) ? -1.0f : 1.0f;
     }
     std::memcpy(static_cast<uint8_t*>(s.val.contents) + s.val_at, m.values.data(), m.values.size());
     m.gpu = uint32_t(s.tri_at) + 1;
@@ -268,8 +282,7 @@ struct Baker {
 
     // every triangle of the batch, against every triangle of the scene (scene: 9 floats a triangle; first: each
     // batch mesh's first triangle in it)
-    void Run(id<MTLDevice> dev, const std::vector<float>& scene, const std::vector<std::pair<Mesh*, uint32_t>>& batch) {
-        const auto t0 = Clock::now();
+    bool Build(id<MTLDevice> dev, const std::vector<float>& scene, id<MTLAccelerationStructure> __strong* out, id<MTLBuffer> __strong* out_verts) {
         const uint32_t tris = uint32_t(scene.size() / 9);
         id<MTLBuffer> vb = [dev newBufferWithBytes:scene.data() length:scene.size() * 4 options:MTLResourceStorageModeShared];
         MTLAccelerationStructureTriangleGeometryDescriptor* g = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
@@ -282,7 +295,7 @@ struct Baker {
         const MTLAccelerationStructureSizes sz = [dev accelerationStructureSizesWithDescriptor:d];
         id<MTLAccelerationStructure> as = [dev newAccelerationStructureWithSize:sz.accelerationStructureSize];
         id<MTLBuffer> scratch = [dev newBufferWithLength:std::max<NSUInteger>(sz.buildScratchBufferSize, 256) options:MTLResourceStorageModePrivate];
-        if (!as || !scratch) return;
+        if (!as || !scratch) return false;
         {
             id<MTLCommandBuffer> cb = [queue commandBuffer];
             id<MTLAccelerationStructureCommandEncoder> e = [cb accelerationStructureCommandEncoder];
@@ -291,6 +304,17 @@ struct Baker {
             [cb commit];
             [cb waitUntilCompleted];
         }
+        *out = as, *out_verts = vb;
+        return true;
+    }
+
+    void Run(id<MTLDevice> dev, const std::vector<float>& scene, const std::vector<std::pair<Mesh*, uint32_t>>& batch,
+             id<MTLAccelerationStructure> __strong* built, id<MTLBuffer> __strong* built_verts) {
+        const auto t0 = Clock::now();
+        const uint32_t tris = uint32_t(scene.size() / 9);
+        if (!Build(dev, scene, built, built_verts)) return;
+        id<MTLAccelerationStructure> as = *built;
+        id<MTLBuffer> vb = *built_verts;
         // the points: each triangle's grid, pulled a hair inside so a point on an edge is on the triangle
         struct Point {
             uint32_t tri;
@@ -303,11 +327,7 @@ struct Baker {
             m->grid.resize(n);
             for (size_t i = 0; i < n; i++) {
                 const float* q = &m->xyz[i * 9];
-                const float e1[3] = {q[3] - q[0], q[4] - q[1], q[5] - q[2]}, e2[3] = {q[6] - q[0], q[7] - q[1], q[8] - q[2]};
-                const float nx = e1[1] * e2[2] - e1[2] * e2[1], ny = e1[2] * e2[0] - e1[0] * e2[2], nz = e1[0] * e2[1] - e1[1] * e2[0];
-                const float to[3] = {m->eye[0] - (q[0] + q[3] + q[6]) / 3, m->eye[1] - (q[1] + q[4] + q[7]) / 3, m->eye[2] - (q[2] + q[5] + q[8]) / 3};
-                const bool turned = m->facing && Facing() == kByWinding ? m->facing < 0 : nx * to[0] + ny * to[1] + nz * to[2] < 0;
-                const uint32_t side = turned ? 0x80000000u : 0u;
+                const uint32_t side = Turned(*m, q) ? 0x80000000u : 0u;
                 back += side != 0, all++;
                 const uint32_t k = GridOf(q);
                 m->grid[i] = uint8_t(k);
@@ -370,6 +390,7 @@ void Worker() {
             s.ready = 0;
             s.scene = want;
             s.meshes.clear();
+            s.live = nil, s.live_verts = nil;
             s.pending.clear();
             s.pending_tris = s.total_tris = 0;
             s.tri_at = s.val_at = 0;
@@ -394,6 +415,22 @@ void Worker() {
             s.ready = want;
             s.gen++;
             LOGR("baked ao: scene %08X: %zu meshes, %zu triangles from the cache, %zu to bake again", want, s.meshes.size(), s.total_tris, stale);
+            continue;
+        }
+        // rays per pixel with nothing to bake (a scene all from the cache): the structure still wanted, once
+        if (s.pending.empty() && g_pixel_rays.load(std::memory_order_relaxed) && !s.live && s.total_tris) {
+            const uint32_t scene = s.scene;
+            std::vector<float> all;
+            all.reserve(s.total_tris * 9);
+            for (auto& [content, m] : s.meshes) all.insert(all.end(), m.xyz.begin(), m.xyz.end());
+            lock.unlock();
+            id<MTLAccelerationStructure> as = nil;
+            id<MTLBuffer> verts = nil;
+            @autoreleasepool {
+                baker.Build(s.dev, all, &as, &verts);
+            }
+            lock.lock();
+            if (s.scene == scene) s.live = as, s.live_verts = verts;
             continue;
         }
         if (s.pending.empty() || (s.pending_tris < kBatchTriangles && Clock::now() - s.oldest < kBatchAge)) continue;
@@ -422,11 +459,14 @@ void Worker() {
         lock.unlock();
         std::vector<std::pair<Mesh*, uint32_t>> batch;
         for (auto& [content, m] : work) batch.emplace_back(&m, first[content]);
+        id<MTLAccelerationStructure> built = nil;
+        id<MTLBuffer> built_verts = nil;
         @autoreleasepool {
-            baker.Run(s.dev, all, batch);
+            baker.Run(s.dev, all, batch, &built, &built_verts);
         }
         lock.lock();
         if (s.scene != scene) continue;
+        if (built) s.live = built, s.live_verts = built_verts;
         std::vector<std::pair<uint64_t, const Mesh*>> done;
         for (auto& [content, m] : work) {
             auto it = s.meshes.find(content);
@@ -453,7 +493,8 @@ bool Start() {
     }
     s.tri = [s.dev newBufferWithLength:kTriCapacity * 8 options:MTLResourceStorageModeShared];
     s.val = [s.dev newBufferWithLength:kValCapacity options:MTLResourceStorageModeShared];
-    if (!s.tri || !s.val) return false;
+    s.corners = [s.dev newBufferWithLength:kTriCapacity * 40 options:MTLResourceStorageModeShared];
+    if (!s.tri || !s.val || !s.corners) return false;
     std::thread(Worker).detach();
     return true;
 }
@@ -504,6 +545,14 @@ void CheckFacing(const std::vector<float>& xyz, int facing, const float held[3])
 
 id<MTLBuffer> Triangles() { return S().tri; }
 id<MTLBuffer> Values() { return S().val; }
+id<MTLBuffer> Corners() { return S().corners; }
+bool Live(id<MTLAccelerationStructure>* as, id<MTLBuffer>* verts) {
+    Store& s = S();
+    std::lock_guard lock(s.mu);
+    if (!s.live) return false;
+    *as = s.live, *verts = s.live_verts;
+    return true;
+}
 
 uint32_t Lookup(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
     if ((g_strength.load(std::memory_order_relaxed) <= 0 && !g_view.load(std::memory_order_relaxed)) || !g_eligible || prim < 5 || prim > 10 || !s.streams[0].vb || !(s.vs_handle & 1) ||
