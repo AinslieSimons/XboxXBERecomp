@@ -559,7 +559,8 @@ float bakedao_one(const device uchar* val, uint first, uint n, uint r, uint c) {
 float bakedao_at(uint prim, float3 bary, const device uint2* tri, const device uchar* val) {
     uint2 t = tri[uint(aoc.x) + prim];
     uint n = max(t.y, 1u);
-    float3 w = bakedao_weights(prim, bary);
+    float3 w = max(bakedao_weights(prim, bary), 0.0);  // an edge pixel's place can fall outside its triangle (MSAA)
+    w /= max(w.x + w.y + w.z, 1e-6);
     float fu = w.y * float(n), fv = w.z * float(n);
     uint r = min(uint(fu), n - 1), c = min(uint(fv), n - 1);
     float a = fu - float(r), b = fv - float(c), v;
@@ -596,6 +597,12 @@ float bakedao_rays(uint prim, float3 bary, float2 px, raytracing::primitive_acce
     if (l < 1e-9) return 1.0;
     n = n * (t[9] / l);
     const float radius = 8.0, eps = 0.02, layer = 0.25, layer_cos = 0.95;
+    // the bake's inset (gpu/baked_ao.mm inset_weights, kInset 0.05): 5 cm in from each edge, which also brings back a
+    // place MSAA put outside the triangle
+    float area2 = length(cross(B - A, C - A));
+    float3 m = min(0.05 * float3(length(C - B), length(A - C), length(B - A)) / max(area2, 1e-9), 0.3);
+    float3 over = max(b - m, 0.0);
+    b = m + over * ((1.0 - (m.x + m.y + m.z)) / max(over.x + over.y + over.z, 1e-9));
     float3 o = A * b.x + B * b.y + C * b.z;
     float3 u = normalize(abs(n.x) > 0.5 ? float3(n.y, -n.x, 0) : float3(0, n.z, -n.y)), w = cross(n, u);
     float j1 = fract(52.9829189 * fract(dot(floor(px), float2(0.06711056, 0.00583715))));

@@ -33,7 +33,7 @@ using Clock = std::chrono::steady_clock;
 // meshes are wound either way: roads face down, barriers out, and every visible face reports front facing). A hit on a surface facing within about 18 degrees of the
 // point's own and less than kLayer from its plane is not an occluder: the city's roads are laid in overlapping layers
 // (nearly half of Hong Kong's ground cells hold two within 30 cm), which otherwise darken each other a flat grey
-constexpr float kRadius = 8.0f, kEps = 0.02f, kLayer = 0.25f, kLayerCos = 0.95f;
+constexpr float kRadius = 8.0f, kEps = 0.02f, kLayer = 0.25f, kLayerCos = 0.95f, kInset = 0.05f;
 constexpr uint32_t kRays = 128;
 // XBE_AO_TEXEL (metres) and XBE_AO_CAP (testing, to compare): the grid's spacing, and the most steps along a triangle's
 // longest edge. A city's walls are mostly triangles tens of metres long, so the cap sets their spacing
@@ -43,7 +43,7 @@ float EnvOr(const char* name, float otherwise, float least, float most) {
 }
 const float kTexel = EnvOr("XBE_AO_TEXEL", 0.25f, 0.05f, 4.0f);
 const uint32_t kCap = uint32_t(EnvOr("XBE_AO_CAP", 16, 1, 255));  // a byte a triangle holds its steps
-constexpr uint32_t kFormat = 5;                                      // the file's layout and the bake's method
+constexpr uint32_t kFormat = 6;                                      // the file's layout and the bake's method
 constexpr size_t kTriCapacity = size_t(4) << 20, kValCapacity = size_t(128) << 20;
 constexpr uint64_t kRaysPerBuffer = uint64_t(4) << 20;               // one command buffer's rays: about a millisecond
 constexpr size_t kBatchTriangles = 20000;                            // a bake starts at this many new triangles
@@ -219,7 +219,16 @@ const char* kBakeSource = R"(
 using namespace metal;
 using namespace raytracing;
 struct Point { uint tri; float a, b; };
-struct Params { uint rays; float radius, eps, layer, layer_cos; };
+struct Params { uint rays; float radius, eps, layer, layer_cos, inset; };
+// weights moved to at least d metres from each edge (a small triangle's: at most 0.3 of the way across). A point on the
+// edge of an inside corner lies in the neighbouring surface's plane, and its rays pass that surface by: it came out open,
+// and the grid spread that light along the corner
+float3 inset_weights(float3 A, float3 B, float3 C, float3 w, float d) {
+    const float area2 = length(cross(B - A, C - A));
+    const float3 m = min(d * float3(length(C - B), length(A - C), length(B - A)) / max(area2, 1e-9), 0.3);
+    const float3 over = max(w - m, 0.0);
+    return m + over * ((1.0 - (m.x + m.y + m.z)) / max(over.x + over.y + over.z, 1e-9));
+}
 float radical(uint b) { return float(reverse_bits(b)) * 2.3283064365386963e-10; }
 kernel void bake(uint id [[thread_position_in_grid]], const device Point* pts [[buffer(0)]], const device packed_float3* v [[buffer(1)]],
                  device float* out [[buffer(2)]], constant Params& p [[buffer(3)]], primitive_acceleration_structure as [[buffer(4)]]) {
@@ -231,7 +240,8 @@ kernel void bake(uint id [[thread_position_in_grid]], const device Point* pts [[
     float l = length(n);
     if (l < 1e-9) { out[id] = 1; return; }
     n /= l;
-    float3 o = A + (B - A) * x.a + (C - A) * x.b;
+    const float3 at_w = inset_weights(A, B, C, float3(1.0 - x.a - x.b, x.a, x.b), p.inset);
+    float3 o = A * at_w.x + B * at_w.y + C * at_w.z;
     float3 u = normalize(abs(n.x) > 0.5 ? float3(n.y, -n.x, 0) : float3(0, n.z, -n.y)), w = cross(n, u);
     intersection_params ip;
     ip.set_triangle_cull_mode(triangle_cull_mode::none);
@@ -343,8 +353,8 @@ struct Baker {
         id<MTLBuffer> ob = [dev newBufferWithLength:pts.size() * 4 options:MTLResourceStorageModeShared];
         const struct {
             uint32_t rays;
-            float radius, eps, layer, layer_cos;
-        } params{kRays, kRadius, kEps, kLayer, kLayerCos};
+            float radius, eps, layer, layer_cos, inset;
+        } params{kRays, kRadius, kEps, kLayer, kLayerCos, kInset};
         const size_t per = size_t(std::max<uint64_t>(1, kRaysPerBuffer / kRays));
         for (size_t at = 0; at < pts.size(); at += per) {
             const size_t n = std::min(per, pts.size() - at);
