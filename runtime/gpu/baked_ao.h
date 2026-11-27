@@ -30,6 +30,11 @@ inline std::atomic<float> g_strength{0.0f};  // 0 off, 1 the occlusion as baked
 inline std::atomic<uint32_t> g_view{0};
 // g_view 8 leaves out blended 3D draws: all of them, or with any set only those of these vertex programs (microcode hashes)
 inline std::atomic<uint64_t> g_hide[8]{};
+// the title's, for a draw through SetVertexShaderInput: a still object it places. mesh names what is drawn (its buffers,
+// indices and count). Returns 0 for none, else an id of this mesh at this place, with world the object's transform
+// (3 rows of 4), the same bits every time for one id. Such a draw takes the baked occlusion and casts into it: its
+// triangles join the scene in world places, and the world's meshes beside it are baked again
+inline uint32_t (*g_prop)(const State&, uint64_t mesh, float world[12]) = nullptr;
 // the draw being executed: its entry from Lookup (0 none), set by the render thread around the backend's Draw
 inline uint32_t g_draw = 0;
 
