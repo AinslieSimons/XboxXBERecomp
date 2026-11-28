@@ -729,6 +729,13 @@ void Render(float* out, uint32_t frames) {
             if (v.fxin >= 0 && v.fxin < 32 && !v.stopped) g_fx_taken |= 1u << v.fxin;
     for (uint32_t b = 0; b < 32; b++)
         if (FxTaken(b)) g_fx_in[b].assign(frames, 0.0f);
+    // the effect working each such bin in place, for app fx_send
+    int bin_fx[32];
+    std::fill(std::begin(bin_fx), std::end(bin_fx), -1);
+    if (g_fx_taken && app::kGame.fx_send)
+        for (uint32_t e = 0; e < g_effects.size(); e++)
+            if (g_effects[e].in >= 0 && g_effects[e].in == g_effects[e].out && FxTaken(uint32_t(g_effects[e].in)))
+                bin_fx[g_effects[e].in] = int(e);
     const bool capture = g_fx_taken && FxCaptureName();
     static uint64_t voices_listed = 0;
     const bool list_voices = capture && g_fx_cap_time - voices_listed >= audio::kRate;
@@ -762,6 +769,18 @@ void Render(float* out, uint32_t frames) {
         float fx1[8] = {}, fx0[8] = {};
         uint8_t fxc[8] = {};
         const uint32_t nfx = FxSends(v, fx1, fxc), slots = std::min<uint32_t>(v.nbins, 8);
+        // its sends to a bin app fx_send works go to its own block first
+        static std::vector<float> own[8];
+        float* send_to[8] = {};
+        for (uint32_t k = 0; k < slots; k++) {
+            if (!FxTaken(v.bin[k])) continue;
+            if (bin_fx[v.bin[k]] >= 0) {
+                own[k].assign(frames, 0.0f);
+                send_to[k] = own[k].data();
+            } else {
+                send_to[k] = g_fx_in[v.bin[k]].data();
+            }
+        }
         bool fxs = nfx > 0;
         for (uint32_t k = 0; k < slots; k++) {
             fx0[k] = fresh ? 0.0f : v.fx_was[k];
@@ -901,7 +920,7 @@ void Render(float* out, uint32_t frames) {
                 if (fxs)
                     for (uint32_t k = 0; k < slots; k++)
                         if (fxc[k] == c && (fx0[k] > 0 || fx1[k] > 0))
-                            g_fx_in[v.bin[k]][i] += a * (fx0[k] + (fx1[k] - fx0[k]) * w) * fade;
+                            send_to[k][i] += a * (fx0[k] + (fx1[k] - fx0[k]) * w) * fade;
                 l += a * (g0[c][0] + (g[c][0] - g0[c][0]) * w) * fade;
                 r += a * (g0[c][1] + (g[c][1] - g0[c][1]) * w) * fade;
                 mono += a;
@@ -916,6 +935,14 @@ void Render(float* out, uint32_t frames) {
             out[i * 2 + 1] += r;
             if (sends) g_reverb_in[i] += mono * (rv0 + (rv - rv0) * w) * fade;
             v.pos += step0 + dstep * double(i + 1);
+        }
+        for (uint32_t k = 0; k < slots; k++) {
+            const uint32_t b = v.bin[k];
+            if (!send_to[k] || b >= 32 || bin_fx[b] < 0 || send_to[k] == g_fx_in[b].data()) continue;
+            FxEffect& fx = g_effects[bin_fx[b]];
+            app::kGame.fx_send(uint32_t(bin_fx[b]), fx.state.data(), uint32_t(fx.state.size()), obj, send_to[k], frames);
+            float* to = g_fx_in[b].data();
+            for (uint32_t i = 0; i < frames; i++) to[i] += send_to[k][i];
         }
     }
     if (g_fx_taken) {

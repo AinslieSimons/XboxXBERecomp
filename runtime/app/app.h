@@ -220,6 +220,10 @@ struct GameInfo {
     // leave them, their count, the bin's samples, worked in place, frames). False: not modelled, the bin plays as it
     // was mixed. Called on the audio thread with DSOUND's lock held (xdk/dsound.cpp; PGR2: src/game/dsp_effects.cpp)
     bool (*dsp_effect)(uint32_t effect, int32_t* state, uint32_t words, float* samples, uint32_t frames) = nullptr;
+    // one voice's share of a bin that effect works, before the voices are summed into it: (that effect, its state words,
+    // their count, the voice, its samples for the bin, worked in place, frames), to process each voice alone (PGR2's
+    // Smooth engine distortion, which saturates each engine layer apart). Same thread and lock as dsp_effect
+    void (*fx_send)(uint32_t effect, int32_t* state, uint32_t words, uint32_t voice, float* samples, uint32_t frames) = nullptr;
     // movies step one frame per game frame and the host holds a frame BinkWait says is early (xdk/bink.cpp); off for a
     // title whose movie loop waits on BinkWait itself
     bool bink_frame_hold = true;
