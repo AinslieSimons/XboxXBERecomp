@@ -967,7 +967,14 @@ void Render(float* out, uint32_t frames) {
             std::memcpy(v.g_was, g, sizeof g);
             v.reverb_was = rv;
             v.mixed_in = block;
-            const float* x = g_fx_in[v.fxin].data();
+            float* x = g_fx_in[v.fxin].data();
+            // a block that is not all numbers (an effect run away) is left out, so it cannot silence the whole mix
+            bool finite = true;
+            for (uint32_t i = 0; i < frames && finite; i++) finite = std::isfinite(x[i]);
+            if (!finite) {
+                LOGR_FIRST(8, "dsound: FX-in bin %d held a value that is not a number after its effect: block left out", v.fxin);
+                std::fill(x, x + frames, 0.0f);
+            }
             if (capture) {
                 FxCapture& c = g_fx_cap[v.fxin];
                 c.fxin_l = g[0][0], c.fxin_r = g[0][1], c.fxin_rv = rv;
