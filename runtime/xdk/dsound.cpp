@@ -223,6 +223,10 @@ struct Voice {
     bool active = false, ending = false;  // stream: took a packet since it went quiet, quiet again once they run out
     double pos = 0;  // frames
     uint32_t freq = 0;
+    // the frames it advanced per output frame at the end of the last block it was mixed in; 0 none. The title sets
+    // pitches at 50 Hz and the mixer reads them once a block, so a voice glides from this to the new step across a
+    // block rather than stepping its pitch at the block's first sample (engine sweeps, Doppler)
+    double step_was = 0;
     // stream
     uint32_t max_packets = 1, callback = 0, context = 0;
     std::deque<Packet> packets;
@@ -589,7 +593,17 @@ void Render(float* out, uint32_t frames) {
 
         const uint32_t nch = std::min<uint32_t>(std::max<uint32_t>(v.channels, 1), kMixChannels);
         uint32_t base = v.data + v.play_start;
-        double step = double(v.freq ? v.freq : v.rate) / audio::kRate;
+        static const bool no_glide = [] {
+            const char* e = std::getenv("XBE_DSOUND_NO_GLIDE");
+            return e && *e && *e != '0';
+        }();
+        // the step glides from step0 to step1 across the block; a voice not mixed last block, a new format or sound, or
+        // a jump of more than an octave (a buffer reused for another sound) starts at its new step
+        const double step1 = double(v.freq ? v.freq : v.rate) / audio::kRate;
+        double step0 = v.step_was;
+        if (no_glide || fresh || step0 <= 0 || step1 > step0 * 2 || step1 < step0 * 0.5) step0 = step1;
+        v.step_was = step1;
+        const double dstep = (step1 - step0) / double(frames);
         for (uint32_t i = 0; i < frames; i++) {
             uint32_t f = uint32_t(v.pos);
             uint32_t from = 0, at = f, next_from = 0, next = 0;  // the memory and frames of this sample and the next
@@ -666,7 +680,7 @@ void Render(float* out, uint32_t frames) {
             out[i * 2] += l;
             out[i * 2 + 1] += r;
             if (sends) g_reverb_in[i] += mono * (rv0 + (rv - rv0) * w) * fade;
-            v.pos += step;
+            v.pos += step0 + dstep * double(i + 1);
         }
     }
     if (reverb) {
@@ -1102,6 +1116,7 @@ BUFFER(SetBufferData, 3) {
     v.bytes = v.play_len = v.loop_len = a[2];
     v.play_start = v.loop_start = 0;
     v.pos = 0;
+    v.step_was = 0;
     v.block = -1;
     return 0;
 }
@@ -1277,6 +1292,7 @@ BUFFER(SetOutputBuffer, 2) {
 BUFFER(SetFormat, 2) {
     ReadFormat(v, a[1]);
     v.freq = 0;
+    v.step_was = 0;
     v.block = -1;
     return 0;
 }
@@ -1351,6 +1367,7 @@ STREAM(SetFormat, 2) {
     ReadFormat(v, a[1]);
     if (DsoundLog()) LOG_FIRST(64, "dsound: SetFormat %08X tag %X, %u ch, %u Hz", v.obj, v.tag, v.channels, v.rate);
     v.freq = 0;  // the XDK sets the pitch back to the new format's own rate
+    v.step_was = 0;
     v.block = -1;
     return 0;
 }
