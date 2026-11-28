@@ -227,6 +227,10 @@ struct Voice {
     // pitches at 50 Hz and the mixer reads them once a block, so a voice glides from this to the new step across a
     // block rather than stepping its pitch at the block's first sample (engine sweeps, Doppler)
     double step_was = 0;
+    // a stream's last sample of the packet it finished last, by channel: the sample before its next packet's first,
+    // for the 4 point interpolation (Render); held until the stream runs dry or is flushed
+    float tail_s[6] = {};
+    bool tail_ok = false;
     // an FX-in buffer (DSBCAPS_FXIN): it plays mix bin fxin as the DSP image left it, from its creation until stopped
     int fxin = -1;
     bool stopped = false;
@@ -305,6 +309,20 @@ float BinGain(uint32_t b) {
     return 1.0f / float(1u << std::clamp(h, 0, 7));
 }
 bool FxTaken(uint32_t b) { return b < 32 && (g_fx_taken >> b) & 1; }
+// a voice's sample between two of its frames: 4 point, 3rd order Hermite (Catmull-Rom) through the frames before and
+// after, which pass much less of the images and aliases a pitched voice makes than a straight line between the two.
+// XBE_DSOUND_LINEAR=1: the straight line, as before.
+bool LinearResample() {
+    static const bool on = [] {
+        const char* e = std::getenv("XBE_DSOUND_LINEAR");
+        return e && *e && *e != '0';
+    }();
+    return on;
+}
+inline float Hermite(float p0, float p1, float p2, float p3, float t) {
+    const float c1 = 0.5f * (p2 - p0), c2 = p0 - 2.5f * p1 + 2.0f * p2 - 0.5f * p3, c3 = 0.5f * (p3 - p0) + 1.5f * (p1 - p2);
+    return ((c3 * t + c2) * t + c1) * t + p1;
+}
 float g_rolloff = 1;  // the listener's rolloff factor (IDirectSound_SetRolloffFactor): 1 halves the level each doubling
 // Completed packets' callbacks, run as the XDK runs them: in DirectSoundDoWork on the title's thread, so they never
 // overlap the title's own stream code. A stream flushed or released runs its own at once, before it is gone.
@@ -663,6 +681,7 @@ void Render(float* out, uint32_t frames) {
 
         const uint32_t nch = std::min<uint32_t>(std::max<uint32_t>(v.channels, 1), kMixChannels);
         uint32_t base = v.data + v.play_start;
+        const bool linear = LinearResample();
         static const bool no_glide = [] {
             const char* e = std::getenv("XBE_DSOUND_NO_GLIDE");
             return e && *e && *e != '0';
@@ -677,9 +696,15 @@ void Render(float* out, uint32_t frames) {
         for (uint32_t i = 0; i < frames; i++) {
             uint32_t f = uint32_t(v.pos);
             uint32_t from = 0, at = f, next_from = 0, next = 0;  // the memory and frames of this sample and the next
+            uint32_t prev_from = 0, prev = f, after_from = 0, after = f;  // and of the one before and the one after next
+            bool use_tail = false;
             if (v.stream) {
                 while (!v.packets.empty() && f >= FramesOf(v, v.packets.front().size)) {
                     Packet pk = v.packets.front();
+                    if (const uint32_t n = FramesOf(v, pk.size); n && !linear) {
+                        for (uint32_t c = 0; c < nch; c++) v.tail_s[c] = Sample(v, pk.data, n - 1, int(c));
+                        v.tail_ok = true;
+                    }
                     v.packets.pop_front();
                     pk.used = pk.size;
                     Complete(v, pk, 0);
@@ -688,6 +713,7 @@ void Render(float* out, uint32_t frames) {
                 }
                 if (v.packets.empty()) {
                     v.pos = 0;
+                    v.tail_ok = false;
                     if (v.ending) Deactivate(v);
                     break;
                 }
@@ -700,6 +726,18 @@ void Render(float* out, uint32_t frames) {
                     next_from = v.packets[1].data, next = 0;
                 } else {
                     next_from = pk.data, next = f;
+                }
+                if (!linear) {
+                    // the frame before (the last packet's tail at a packet's first) and the one after next: across the
+                    // queued packets, the last one held where they run out, as next is
+                    if (f) prev_from = pk.data, prev = f - 1;
+                    else if (v.tail_ok) use_tail = true;
+                    else prev_from = pk.data, prev = f;
+                    uint32_t off = f + 2;
+                    size_t k = 0;
+                    while (k + 1 < v.packets.size() && off >= FramesOf(v, v.packets[k].size)) off -= FramesOf(v, v.packets[k++].size);
+                    const uint32_t nk = FramesOf(v, v.packets[k].size);
+                    after_from = v.packets[k].data, after = off < nk ? off : (nk ? nk - 1 : 0);
                 }
             } else {
                 uint32_t start = v.looping ? FramesOf(v, v.loop_start) : 0;
@@ -718,6 +756,13 @@ void Render(float* out, uint32_t frames) {
                 from = next_from = base;
                 at = f;
                 next = f + 1 < end ? f + 1 : v.looping ? start : f;
+                if (!linear) {
+                    const bool wraps = v.looping && end > start;
+                    prev_from = after_from = base;
+                    prev = f > start ? f - 1 : wraps ? end - 1 : f;
+                    const uint32_t g2 = f + 2;
+                    after = g2 < end ? g2 : wraps ? start + (g2 - end) % (end - start) : (end ? end - 1 : 0);
+                }
             }
             if (ending && !v.tail) break;
             // how far along from g0 to g: across the block, or over the fade in; a stopped one fades to silence
@@ -727,7 +772,12 @@ void Render(float* out, uint32_t frames) {
             for (uint32_t c = 0; c < nch; c++) {
                 if (g[c][0] == 0 && g[c][1] == 0 && g0[c][0] == 0 && g0[c][1] == 0 && !v.filtered && !sends && !fxs) continue;  // a filter keeps running, so it never resumes stale
                 float a = Sample(v, from, at, int(c)), a1 = Sample(v, next_from, next, int(c));
-                a += (a1 - a) * t;
+                if (linear) {
+                    a += (a1 - a) * t;
+                } else {
+                    const float a0 = use_tail ? v.tail_s[c] : Sample(v, prev_from, prev, int(c));
+                    a = Hermite(a0, a, a1, Sample(v, after_from, after, int(c)), t);
+                }
                 if (v.filtered) {
                     // a state variable low pass, its trapezoidal form (stable at any cutoff and resonance)
                     const float a1 = 1 / (1 + v.lp_g * (v.lp_g + v.lp_k)), a2 = v.lp_g * a1, a3 = v.lp_g * a2;
@@ -1489,6 +1539,7 @@ static void FlushStream(Voice& v) {
     for (auto& pk : v.packets) Complete(v, pk, kFlushed);
     v.packets.clear();
     v.pos = 0;
+    v.tail_ok = false;
     for (auto it = g_done.begin(); it != g_done.end();) {
         if (it->voice != v.obj) {
             ++it;
