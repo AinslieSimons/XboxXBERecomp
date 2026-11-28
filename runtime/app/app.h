@@ -215,6 +215,11 @@ struct GameInfo {
     // place of the DSP image's effects: a title whose image applies a volume there (PGR2's radio, at the music
     // volume) reports it here, read on the audio thread at each mix; none is full level
     float (*send_level)() = nullptr;
+    // an effect of the title's DSP image that works a mix bin in place, run on the host on that bin's block for the
+    // FX-in voices (DSBCAPS_FXIN) that play the bin: (effect index, its state words as the image and SetEffectData
+    // leave them, their count, the bin's samples, worked in place, frames). False: not modelled, the bin plays as it
+    // was mixed. Called on the audio thread with DSOUND's lock held (xdk/dsound.cpp; PGR2: src/game/dsp_effects.cpp)
+    bool (*dsp_effect)(uint32_t effect, int32_t* state, uint32_t words, float* samples, uint32_t frames) = nullptr;
     // movies step one frame per game frame and the host holds a frame BinkWait says is early (xdk/bink.cpp); off for a
     // title whose movie loop waits on BinkWait itself
     bool bink_frame_hold = true;

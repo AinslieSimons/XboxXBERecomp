@@ -227,6 +227,10 @@ struct Voice {
     // pitches at 50 Hz and the mixer reads them once a block, so a voice glides from this to the new step across a
     // block rather than stepping its pitch at the block's first sample (engine sweeps, Doppler)
     double step_was = 0;
+    // an FX-in buffer (DSBCAPS_FXIN): it plays mix bin fxin as the DSP image left it, from its creation until stopped
+    int fxin = -1;
+    bool stopped = false;
+    float fx_was[8] = {};  // its sends to bins an FX-in voice plays, by slot, at the end of the last block
     // stream
     uint32_t max_packets = 1, callback = 0, context = 0;
     std::deque<Packet> packets;
@@ -276,6 +280,31 @@ bool ReverbOn() {
     }();
     return on;
 }
+// FX-in voices: the bins they play (this block), those bins' sums, the bins' headroom (IDirectSound_SetMixBinHeadroom,
+// the APU's shift of a bin's sum; none set: the library's default) and the image's effects (their input and output
+// bins and state words, SetEffectData written into them), the ones that work a bin in place run by app dsp_effect.
+// XBE_DSOUND_NO_FX=1: FX-in voices left silent and their bins heard as effect sends, as before.
+uint32_t g_fx_taken = 0;
+std::vector<float> g_fx_in[32];
+int8_t g_bin_headroom[32] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+                             -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+struct FxEffect {
+    int in = -1, out = -1;
+    std::vector<int32_t> state;
+};
+std::vector<FxEffect> g_effects;
+bool FxOn() {
+    static const bool on = [] {
+        const char* e = std::getenv("XBE_DSOUND_NO_FX");
+        return !(e && *e && *e != '0');
+    }();
+    return on;
+}
+float BinGain(uint32_t b) {
+    const int h = b < 32 && g_bin_headroom[b] >= 0 ? g_bin_headroom[b] : int(XDK_DSound_MixBinHeadroom);
+    return 1.0f / float(1u << std::clamp(h, 0, 7));
+}
+bool FxTaken(uint32_t b) { return b < 32 && (g_fx_taken >> b) & 1; }
 float g_rolloff = 1;  // the listener's rolloff factor (IDirectSound_SetRolloffFactor): 1 halves the level each doubling
 // Completed packets' callbacks, run as the XDK runs them: in DirectSoundDoWork on the title's thread, so they never
 // overlap the title's own stream code. A stream flushed or released runs its own at once, before it is gone.
@@ -365,6 +394,28 @@ constexpr float kMixBinGain = 1.0f / float(1u << XDK_DSound_MixBinHeadroom);
 constexpr uint32_t kMixChannels = 6;
 Voice* Find(uint32_t obj);
 
+// a voice's sends to the bins FX-in voices play, by mix bin slot: the gain into that bin's sum (its level, the voice's
+// volume and headroom, the bin's headroom) and the voice channel the slot carries, as Levels lays the slots out
+uint32_t FxSends(const Voice& v, float gain[8], uint8_t chan[8]) {
+    if (!g_fx_taken || !v.nbins || v.fxin >= 0) return 0;
+    const uint32_t channels = std::min<uint32_t>(std::max<uint32_t>(v.channels, 1), kMixChannels);
+    const uint32_t n = std::min<uint32_t>(v.nbins, 8), voices = (channels - 1) / 2 + 1;
+    const uint32_t per = std::max<uint32_t>(n / voices, 2);
+    uint32_t any = 0;
+    for (uint32_t s = 0; s < n; s++) {
+        gain[s] = 0;
+        chan[s] = 0;
+        const uint32_t b = v.bin[s];
+        if (!FxTaken(b) || v.bin_mb[b] <= -10000) continue;
+        const uint32_t c = channels == 1 ? 0 : (s / per) * 2 + (s % per) % 2;
+        if (c >= channels) continue;
+        chan[s] = uint8_t(c);
+        gain[s] = Db(v.bin_mb[b]) * v.volume * v.headroom * BinGain(b);
+        any++;
+    }
+    return any;
+}
+
 // reverb (when asked): the voice's send to the reverb (mix bin 10), its channels summed
 void Levels(Voice& v, float g[kMixChannels][2], float* reverb = nullptr) {
     if (reverb) *reverb = 0;
@@ -421,6 +472,7 @@ void Levels(Voice& v, float g[kMixChannels][2], float* reverb = nullptr) {
         for (uint32_t s = first + (channels == 1 ? 0 : c % 2); s < last && s < n; s += step) {
             uint32_t b = bin[s];
             if (speakers && (b == 3 || b > 9)) continue;  // sub and effect sends
+            if (FxTaken(b)) continue;                       // played by its FX-in voice (Render)
             if (b == kReverbBin && ReverbOn()) continue;  // the reverb's own (below)
             // the centre and the back pair folded into left and right 3 dB down, as a stereo downmix of 5.1 does
             const float fold = b == 2 || (speakers && (b == 4 || b == 5)) ? 0.707f : 1.0f;
@@ -574,7 +626,14 @@ void Render(float* out, uint32_t frames) {
     const bool reverb = ReverbOn();
     if (reverb) g_reverb_in.assign(frames, 0.0f);
     constexpr uint32_t kFadeIn = 64, kFadeOut = 96;  // frames: 1.3 and 2 ms
+    g_fx_taken = 0;
+    if (FxOn())
+        for (auto& [obj, v] : g_voices)
+            if (v.fxin >= 0 && v.fxin < 32 && !v.stopped) g_fx_taken |= 1u << v.fxin;
+    for (uint32_t b = 0; b < 32; b++)
+        if (FxTaken(b)) g_fx_in[b].assign(frames, 0.0f);
     for (auto& [obj, v] : g_voices) {
+        if (v.fxin >= 0) continue;  // mixed from its bin below
         if (v.paused || v.sync || (!v.stream && !v.playing && !v.tail)) continue;
         if (solo_tag >= 0 && long(v.tag) != solo_tag) continue;
         if (solo_obj && obj != solo_obj) continue;
@@ -588,6 +647,17 @@ void Render(float* out, uint32_t frames) {
         std::memcpy(v.g_was, g, sizeof g);
         v.reverb_was = rv;
         const bool sends = rv > 0 || rv0 > 0;
+        // into the FX-in voices' bins: from the last block's gains, or silence for a voice not mixed then
+        float fx1[8] = {}, fx0[8] = {};
+        uint8_t fxc[8] = {};
+        const uint32_t nfx = FxSends(v, fx1, fxc), slots = std::min<uint32_t>(v.nbins, 8);
+        bool fxs = nfx > 0;
+        for (uint32_t k = 0; k < slots; k++) {
+            fx0[k] = fresh ? 0.0f : v.fx_was[k];
+            fxs |= fx0[k] > 0;
+            if (!FxTaken(v.bin[k])) fx0[k] = fx1[k] = 0;
+            v.fx_was[k] = fx1[k];
+        }
         v.mixed_in = block;
         const bool ending = !v.stream && !v.playing;  // stopped: its tail
 
@@ -655,7 +725,7 @@ void Render(float* out, uint32_t frames) {
             const float fade = ending ? float(v.tail--) / kFadeOut : 1.0f;
             float t = float(v.pos - f), l = 0, r = 0, mono = 0;
             for (uint32_t c = 0; c < nch; c++) {
-                if (g[c][0] == 0 && g[c][1] == 0 && g0[c][0] == 0 && g0[c][1] == 0 && !v.filtered && !sends) continue;  // a filter keeps running, so it never resumes stale
+                if (g[c][0] == 0 && g[c][1] == 0 && g0[c][0] == 0 && g0[c][1] == 0 && !v.filtered && !sends && !fxs) continue;  // a filter keeps running, so it never resumes stale
                 float a = Sample(v, from, at, int(c)), a1 = Sample(v, next_from, next, int(c));
                 a += (a1 - a) * t;
                 if (v.filtered) {
@@ -667,6 +737,10 @@ void Render(float* out, uint32_t frames) {
                     s[1] = 2 * v2 - s[1];
                     a += (v2 - a) * v.lp_mix;
                 }
+                if (fxs)
+                    for (uint32_t k = 0; k < slots; k++)
+                        if (fxc[k] == c && (fx0[k] > 0 || fx1[k] > 0))
+                            g_fx_in[v.bin[k]][i] += a * (fx0[k] + (fx1[k] - fx0[k]) * w) * fade;
                 l += a * (g0[c][0] + (g[c][0] - g0[c][0]) * w) * fade;
                 r += a * (g0[c][1] + (g[c][1] - g0[c][1]) * w) * fade;
                 mono += a;
@@ -681,6 +755,33 @@ void Render(float* out, uint32_t frames) {
             out[i * 2 + 1] += r;
             if (sends) g_reverb_in[i] += mono * (rv0 + (rv - rv0) * w) * fade;
             v.pos += step0 + dstep * double(i + 1);
+        }
+    }
+    if (g_fx_taken) {
+        // the image's effects that work an FX-in voice's bin in place, in their order, then each FX-in voice plays its
+        // bin through its own levels and reverb send, gliding from the last block's as the other voices do
+        for (uint32_t e = 0; e < g_effects.size(); e++) {
+            FxEffect& fx = g_effects[e];
+            if (fx.in < 0 || fx.in != fx.out || !FxTaken(uint32_t(fx.in)) || !app::kGame.dsp_effect) continue;
+            app::kGame.dsp_effect(e, fx.state.data(), uint32_t(fx.state.size()), g_fx_in[fx.in].data(), frames);
+        }
+        for (auto& [obj, v] : g_voices) {
+            if (v.fxin < 0 || !FxTaken(uint32_t(v.fxin)) || v.paused) continue;
+            float g[kMixChannels][2], rv = 0, g0[kMixChannels][2] = {};
+            Levels(v, g, reverb ? &rv : nullptr);
+            const bool fresh = v.mixed_in + 1 != block;
+            const float rv0 = fresh ? 0.0f : v.reverb_was;
+            if (!fresh) std::memcpy(g0, v.g_was, sizeof g0);
+            std::memcpy(v.g_was, g, sizeof g);
+            v.reverb_was = rv;
+            v.mixed_in = block;
+            const float* x = g_fx_in[v.fxin].data();
+            for (uint32_t i = 0; i < frames; i++) {
+                const float w = fresh ? std::min(1.0f, float(i + 1) / kFadeIn) : float(i + 1) / float(frames);
+                out[i * 2] += x[i] * (g0[0][0] + (g[0][0] - g0[0][0]) * w);
+                out[i * 2 + 1] += x[i] * (g0[0][1] + (g[0][1] - g0[0][1]) * w);
+                if (reverb && (rv > 0 || rv0 > 0)) g_reverb_in[i] += x[i] * (rv0 + (rv - rv0) * w);
+            }
         }
     }
     if (reverb) {
@@ -803,6 +904,10 @@ uint32_t NewBuffer(uint32_t desc, uint32_t out, uint32_t caller = 0) {
     SetBins(v, R32(desc + 16));
     v.is3d = flags & 0x10;  // DSBCAPS_CTRL3D
     v.headroom = DefaultHeadroom(flags);
+    if (flags & 0x100000) {  // DSBCAPS_FXIN: its input is a mix bin (DSBUFFERDESC dwInputMixBin)
+        v.fxin = int(R32(desc + 20) & 31);
+        LOG_FIRST(16, "dsound: FX-in buffer %08X plays mix bin %d", obj, v.fxin);
+    }
     if (bytes) {
         v.data = v.owned = mem::AllocContiguous(bytes, 0, 0xFFFFFFFF, 4);
         v.bytes = v.play_len = v.loop_len = bytes;
@@ -947,11 +1052,26 @@ HLE_STDCALL(IDirectSound_GetSpeakerConfig, 2) {
     W32(a[1], 0);  // DSSPEAKER_STEREO
     return 0;
 }
-HLE_STDCALL(IDirectSound_SetEffectData, 6) { return 0; }
+// (this, effect, offset, data, bytes, flags): kept in the effect's state words for app dsp_effect
+HLE_STDCALL(IDirectSound_SetEffectData, 6) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (a[1] >= g_effects.size() || (a[2] & 3) || !a[3]) return 0;
+    std::vector<int32_t>& st = g_effects[a[1]].state;
+    const uint32_t first = a[2] / 4, words = a[4] / 4;
+    if (first + words > 4096) return 0;
+    if (st.size() < first + words) st.resize(first + words);
+    for (uint32_t k = 0; k < words; k++) st[first + k] = int32_t(R32(a[3] + 4 * k));
+    return 0;
+}
 // (effect index, description, raw data out): the effects image is not run, as IDirectSound_SetEffectData
 HLE_STDCALL(XAudioSetEffectData, 3) { return 0; }
 HLE_STDCALL(IDirectSound_EnableHeadphones, 2) { return 0; }
-HLE_STDCALL(IDirectSound_SetMixBinHeadroom, 3) { return 0; }
+// (this, bin, headroom): the APU shifts the bin's sum down by it, kept for the FX-in voices' bins
+HLE_STDCALL(IDirectSound_SetMixBinHeadroom, 3) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (a[1] < 32) g_bin_headroom[a[1]] = int8_t(std::min<uint32_t>(a[2], 7));
+    return 0;
+}
 HLE_STDCALL(IDirectSound_CommitDeferredSettings, 1) { return 0; }
 HLE_STDCALL(IDirectSound_SetDopplerFactor, 3) { return 0; }
 HLE_STDCALL(IDirectSound_SetRolloffFactor, 3) {
@@ -1029,9 +1149,23 @@ static uint32_t EffectsDesc(const std::vector<uint8_t>& img, const char* name) {
     uint32_t desc = mem::AllocSystem(8 + std::max(count, 1u) * 32);
     W32(desc, count);
     W32(desc + 4, u32(t + 4));
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    g_effects.assign(count, {});
     for (uint32_t i = 0; i < count; i++) {
         size_t m = t + 8 + i * 32;
         uint32_t d = desc + 8 + i * 32;
+        // its state as the image holds it: words 5 and 6 its input (X:0x1400 + bin x 32) and output (X:0xC00 + bin x
+        // 32, the same bins as the GP writes them) for an effect of one of each
+        FxEffect& fx = g_effects[i];
+        const uint32_t st = u32(m + 8), words = std::min<uint32_t>(u32(m + 12) / 4, 4096);
+        if (st + size_t(words) * 4 <= img.size())
+            for (uint32_t k = 0; k < words; k++) fx.state.push_back(int32_t(u32(st + 4 * k)));
+        auto bin_of = [](int32_t x, int32_t base) { return x >= base && x < base + 0x400 ? (x - base) / 0x20 : -1; };
+        if (fx.state.size() > 6) {
+            fx.in = bin_of(fx.state[5], 0x1400);
+            fx.out = bin_of(fx.state[6], 0xC00) >= 0 ? bin_of(fx.state[6], 0xC00) : bin_of(fx.state[6], 0x1400);
+        }
+        if (DsoundLog()) LOGI("dsound: effect %u: %zu state words, bin %d in, %d out", i, fx.state.size(), fx.in, fx.out);
         for (int k = 0; k < 4; k++) {
             uint32_t size = u32(m + k * 8 + 4);
             uint32_t seg = mem::AllocSystem(std::max(size, 0x40u));
@@ -1123,6 +1257,7 @@ BUFFER(SetBufferData, 3) {
 BUFFER(Play, 4) {
     if (DsoundLog()) LOG_FIRST(8, "dsound: Play %08X flags %X", v.obj, a[3]);
     v.playing = true;
+    v.stopped = false;
     v.tail = 0;
     v.looping = a[3] & 1;
     if (a[3] & 2) v.pos = 0;
@@ -1138,6 +1273,7 @@ BUFFER(Pause, 2) {
 // (this, time low, time high, flags): plays now, the start time is not reproduced
 BUFFER(PlayEx, 4) {
     v.playing = true;
+    v.stopped = false;
     v.tail = 0;
     v.looping = a[3] & 1;
     if (a[3] & 2) v.pos = 0;
@@ -1147,12 +1283,14 @@ BUFFER(PlayEx, 4) {
 BUFFER(Stop, 1) {
     if (v.playing) v.tail = 96;  // fades out (Render)
     v.playing = false;
+    v.stopped = true;
     return 0;
 }
 // (this, time low, time high, flags): stops now, the release envelope is not reproduced
 BUFFER(StopEx, 4) {
     if (v.playing) v.tail = 96;
     v.playing = false;
+    v.stopped = true;
     return 0;
 }
 // (this, start, length) in bytes, 0 length plays to the end. The loop becomes the whole region.
