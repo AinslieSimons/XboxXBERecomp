@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -849,6 +851,77 @@ std::vector<std::vector<uint32_t>> ReplacementLevels(const Replacement& r) {
     std::vector<std::vector<uint32_t>> below = r.mips.empty() ? MakeMips(r.bgra, r.width, r.height) : r.mips;
     for (auto& m : below) levels.push_back(std::move(m));
     return levels;
+}
+
+namespace {
+// the folder's pictures by TextureHash, listed once; the files are read when a texture first matches
+const std::unordered_map<uint64_t, std::filesystem::path>& TexturePack() {
+    static const auto pack = [] {
+        std::unordered_map<uint64_t, std::filesystem::path> found;
+        const char* env = std::getenv("XBE_TEXTURE_DIR");
+        const std::filesystem::path dir = env && *env ? std::filesystem::path(env) : app::ExeDir() / "textures";
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            const std::string stem = it->path().stem().string();
+            if (it->path().extension() != ".tga" || stem.size() != 16) continue;
+            char* rest = nullptr;
+            const uint64_t hash = std::strtoull(stem.c_str(), &rest, 16);
+            if (rest && !*rest) found.emplace(hash, it->path());
+        }
+        if (!found.empty()) LOGR("gpu: texture folder: %zu pictures", found.size());
+        return found;
+    }();
+    return pack;
+}
+
+// an uncompressed 32 bit TGA, either row order, as B8G8R8A8 rows from the top
+bool ReadTga(const std::filesystem::path& path, uint32_t& w, uint32_t& h, std::vector<uint32_t>& out) {
+    constexpr uint32_t kMaxSide = 4096;
+    std::ifstream f(path, std::ios::binary);
+    uint8_t head[18];
+    if (!f.read(reinterpret_cast<char*>(head), sizeof head) || head[1] != 0 || head[2] != 2 || head[16] != 32 ||
+        (head[17] & 0x10))
+        return false;
+    w = head[12] | head[13] << 8;
+    h = head[14] | head[15] << 8;
+    if (!w || !h || w > kMaxSide || h > kMaxSide) return false;
+    f.seekg(head[0], std::ios::cur);  // the image's ID
+    out.resize(size_t(w) * h);
+    for (uint32_t y = 0; y < h; y++) {
+        const uint32_t row = head[17] & 0x20 ? y : h - 1 - y;
+        if (!f.read(reinterpret_cast<char*>(&out[size_t(row) * w]), std::streamsize(w) * 4)) return false;
+    }
+    return true;
+}
+}  // namespace
+
+uint64_t TextureHash(const TextureDesc& d, const uint8_t* guest) { return Hash(guest, LevelSize(d, 0)); }
+
+bool OfferPackPicture(const TextureDesc& d) {
+    const auto& pack = TexturePack();
+    if (pack.empty() || d.cube || d.depth > 1 || d.format == 0x0B) return false;  // P8: its colours are in the palette
+    const FormatInfo& fi = Format(d.format);
+    if (fi.depth || fi.host == Host::None) return false;
+    const uint8_t* guest = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
+    const uint64_t hash = TextureHash(d, guest);
+    const auto found = pack.find(hash);
+    if (found == pack.end()) return false;
+    auto r = std::make_shared<Replacement>();
+    if (!ReadTga(found->second, r->width, r->height, r->bgra)) {
+        static std::atomic<int> told{0};
+        if (told++ < 8) LOGR("gpu: texture folder: %s is not an uncompressed 32 bit TGA", found->second.string().c_str());
+        return false;
+    }
+    r->data = d.data;
+    r->guest_bytes = LevelSize(d, 0);
+    r->guest_hash = Hash(guest, r->guest_bytes);
+    r->format = d.format;
+    r->src_width = d.width;
+    r->src_height = d.height;
+    LOGR("gpu: texture folder: %016llx.tga (%ux%u) for %s %ux%u at %08X", static_cast<unsigned long long>(hash), r->width,
+         r->height, fi.name, d.width, d.height, d.data);
+    RegisterReplacement(std::move(r));
+    return true;
 }
 
 bool CopySurfaceMemory(const Surface& src, const Surface& dst, uint32_t count, uint32_t rects, uint32_t points) {

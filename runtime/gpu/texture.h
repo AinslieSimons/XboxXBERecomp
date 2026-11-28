@@ -82,6 +82,12 @@ void ClearReplacement(uint32_t data_va);
 bool ReplacementHolds(const Replacement& r);
 std::shared_ptr<const Replacement> FindReplacement(uint32_t data_va);  // null when there is none
 bool ReplacementFits(const Replacement& r, const TextureDesc& d);  // read as the texture it was made for
+// The player's own pictures: textures/<hash>.tga beside the executable (XBE_TEXTURE_DIR: another folder), off when there
+// is no such folder (looked for once). <hash> is TextureHash in 16 hex digits. A renderer offers each 2D texture as it
+// uploads it; true when the folder has a picture for these bytes, which is then the texture's Replacement
+bool OfferPackPicture(const TextureDesc& d);
+// level 0 as it lies in guest memory (swizzled or compressed as it is; the format and size are not in it)
+uint64_t TextureHash(const TextureDesc& d, const uint8_t* guest);
 // a mask (text, outlines: alpha values, mostly 0 or full) enlarged `scale` times with sharp edges: Catmull-Rom
 // interpolated, then thresholded at half with an edge about one output pixel wide (from the interpolated gradient)
 std::vector<uint8_t> UpscaleMask(const uint8_t* alpha, uint32_t width, uint32_t height, uint32_t scale);
