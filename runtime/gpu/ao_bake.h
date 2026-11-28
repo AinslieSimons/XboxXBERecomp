@@ -34,6 +34,9 @@ constexpr uint32_t kHasLamps = 0x40000000u;
 // light and must not be darkened. Rays to a lamp stop this far short of it, inside its housing
 // a surface met from behind farther than this does not mark its sample as buried in something
 constexpr float kBuriedWithin = 2.0f;
+// a lamp is a ball of this radius for its shadows, each sample asking it this many ways
+constexpr float kLampSize = 0.6f;
+constexpr uint32_t kLampRays = 16;
 constexpr float kFitting = 0.5f, kLampGap = 0.4f, kLampGain = 1.6f;
 // a file's first eight bytes: the renderer's own bakes as it goes, and a scene baked whole beforehand
 constexpr char kMagicLive[8] = {'X', 'B', 'E', 'A', 'O', 'B', 'K', '1'};

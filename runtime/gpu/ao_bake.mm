@@ -20,7 +20,7 @@ const char* kBakeSource = R"(
 using namespace metal;
 using namespace raytracing;
 struct Point { uint tri; float a, b; };
-struct Params { uint rays; float radius, eps, layer, layer_cos, inset; uint lamps; float fitting, gap, gain, buried_within; };
+struct Params { uint rays; float radius, eps, layer, layer_cos, inset; uint lamps; float fitting, gap, gain, buried_within, size; uint lamp_rays; };
 struct Lamp { packed_float3 p; float reach, fade; };
 // weights moved to at least d metres from each edge (a small triangle's: at most 0.3 of the way across). A point on the
 // edge of an inside corner lies in the neighbouring surface's plane, and its rays pass that surface by: it came out open,
@@ -83,7 +83,9 @@ kernel void bake(uint id [[thread_position_in_grid]], const device Point* pts [[
         const float open = 1 - occluded / float(p.rays);
         // the lamps' light here: the most any one gives (they hang a few metres apart, and added up they were full nearly
         // everywhere, with no pools left). Falling with the square of what is left of its reach, softened by how it faces
-        // the point; one ray each to a lamp that could raise it
+        // the point; to a lamp that could raise it, kLampRays rays, each to its own point of a ball the lamp's size, so that
+        // what stands in the way casts a soft edge (as one point, a lamp threw razor edged shapes across walls from its
+        // own bracket, which the samples then drew as steps). The same points of the ball for every sample: no grain
         float light = 0;
         for (uint i = 0; i < p.lamps; i++) {
             const float3 to = float3(lamps[i].p) - (o + m * p.eps);
@@ -95,20 +97,30 @@ kernel void bake(uint id [[thread_position_in_grid]], const device Point* pts [[
             if (facing <= 0) continue;
             const float left = saturate(1 - d / lamps[i].reach), gives = min(left * left * sqrt(facing) * p.gain, 1.0);
             if (gives <= light) continue;
-            r.origin = o + m * p.eps;
-            r.direction = dir;
-            r.max_distance = max(d - p.gap, p.eps * 2);
-            q.reset(r, as, ip);
-            while (q.next()) {
-                if (q.get_candidate_intersection_type() != intersection_type::triangle) continue;
-                const uint t = q.get_candidate_primitive_id();
-                float3 h = cross(v[t * 3 + 1] - v[t * 3], v[t * 3 + 2] - v[t * 3]);
-                const float hl = length(h);
-                const float3 at = r.origin + r.direction * q.get_candidate_triangle_distance();
-                if (hl > 1e-9 && abs(dot(h / hl, n)) > p.layer_cos && abs(dot(at - o, n)) < p.layer) continue;
-                q.commit_triangle_intersection();
+            float seen = 0;
+            for (uint s2 = 0; s2 < p.lamp_rays; s2++) {
+                // points spread evenly through the ball (a Fibonacci spiral, their distance from its middle as its volume)
+                const float up = 1 - 2 * (float(s2) + 0.5) / float(p.lamp_rays), round = 2.3999632 * float(s2);
+                const float3 spot = float3(sqrt(max(0.0, 1 - up * up)) * cos(round), up, sqrt(max(0.0, 1 - up * up)) * sin(round)) *
+                                    (p.size * pow(fract(float(s2) * 0.6180339887 + 0.5), 1.0 / 3.0));
+                const float3 at_spot = to + spot;
+                const float far = length(at_spot);
+                r.origin = o + m * p.eps;
+                r.direction = at_spot / max(far, 1e-6);
+                r.max_distance = max(far - p.gap, p.eps * 2);
+                q.reset(r, as, ip);
+                while (q.next()) {
+                    if (q.get_candidate_intersection_type() != intersection_type::triangle) continue;
+                    const uint t = q.get_candidate_primitive_id();
+                    float3 h = cross(v[t * 3 + 1] - v[t * 3], v[t * 3 + 2] - v[t * 3]);
+                    const float hl = length(h);
+                    const float3 at = r.origin + r.direction * q.get_candidate_triangle_distance();
+                    if (hl > 1e-9 && abs(dot(h / hl, n)) > p.layer_cos && abs(dot(at - o, n)) < p.layer) continue;
+                    q.commit_triangle_intersection();
+                }
+                if (q.get_committed_intersection_type() == intersection_type::none) seen += 1;
             }
-            if (q.get_committed_intersection_type() == intersection_type::none) light = gives;
+            light = max(light, gives * seen / float(p.lamp_rays));
         }
         out[id * 2 + 1] = light;
         // a quarter of the rays or more met a surface from behind, close by: the point is in or half in something solid (a post through a rail), where no
@@ -362,8 +374,9 @@ bool Baker::Bake(const std::vector<std::pair<Mesh*, uint32_t>>& batch, const Set
         uint32_t rays;
         float radius, eps, layer, layer_cos, inset;
         uint32_t lamps;
-        float fitting, gap, gain, buried_within;
-    } params{how.rays, kRadius, kEps, kLayer, kLayerCos, kInset, lamp_count_, kFitting, kLampGap, kLampGain, kBuriedWithin};
+        float fitting, gap, gain, buried_within, size;
+        uint32_t lamp_rays;
+    } params{how.rays, kRadius, kEps, kLayer, kLayerCos, kInset, lamp_count_, kFitting, kLampGap, kLampGain, kBuriedWithin, kLampSize, kLampRays};
     const size_t per = size_t(std::max<uint64_t>(1, kRaysPerBuffer / how.rays));
     for (size_t at = 0; at < pts.size(); at += per) {
         const size_t n = std::min(per, pts.size() - at);
