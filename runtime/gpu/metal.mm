@@ -2257,6 +2257,13 @@ id<MTLTexture> MetalBackend::BindGuestTexture(const State& s, int stage, const T
         if (sig != tx.sig || !same) {
             tx.sig = sig;
             UploadTexture(tx, d, static_cast<const uint8_t*>(kernel::HostPtr(d.data)), palette.va ? palette.colours : nullptr);
+            // the player's own picture for these bytes, drawn from this draw on (the lines at the top find it after)
+            if (OfferPackPicture(d))
+                if (auto r = FindReplacement(d.data))
+                    if (id<MTLTexture> t = BindReplacement(*r, d, stages.levels[stage])) {
+                        stages.replaced[stage] = true;
+                        return t;
+                    }
         }
     }
     if (d.cube && !fi.depth) CopyCubeTargets(tx, d);
