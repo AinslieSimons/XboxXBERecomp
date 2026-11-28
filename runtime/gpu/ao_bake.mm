@@ -20,7 +20,7 @@ const char* kBakeSource = R"(
 using namespace metal;
 using namespace raytracing;
 struct Point { uint tri; float a, b; };
-struct Params { uint rays; float radius, eps, layer, layer_cos, inset; uint lamps; float fitting, gap, gain; };
+struct Params { uint rays; float radius, eps, layer, layer_cos, inset; uint lamps; float fitting, gap, gain, buried_within; };
 struct Lamp { packed_float3 p; float reach, fade; };
 // weights moved to at least d metres from each edge (a small triangle's: at most 0.3 of the way across). A point on the
 // edge of an inside corner lies in the neighbouring surface's plane, and its rays pass that surface by: it came out open,
@@ -76,7 +76,9 @@ kernel void bake(uint id [[thread_position_in_grid]], const device Point* pts [[
             occluded += 1;
             const uint t = q.get_committed_primitive_id();
             const float3 h = cross(v[t * 3 + 1] - v[t * 3], v[t * 3 + 2] - v[t * 3]);
-            if (dot(r.direction, h) * float(sides[t]) > 0) behind += 1;
+            // only from close by: inside a solid its walls are at hand. A roofed street's ceiling is often one surface facing up
+            // (the deck above), met from behind by half a road point's rays without the point being in anything
+            if (dot(r.direction, h) * float(sides[t]) > 0 && q.get_committed_distance() < p.buried_within) behind += 1;
         }
         const float open = 1 - occluded / float(p.rays);
         // the lamps' light here: the most any one gives (they hang a few metres apart, and added up they were full nearly
@@ -109,7 +111,7 @@ kernel void bake(uint id [[thread_position_in_grid]], const device Point* pts [[
             if (q.get_committed_intersection_type() == intersection_type::none) light = gives;
         }
         out[id * 2 + 1] = light;
-        // a quarter of the rays or more met a surface from behind: the point is in or half in something solid (a post through a rail), where no
+        // a quarter of the rays or more met a surface from behind, close by: the point is in or half in something solid (a post through a rail), where no
         // pixel shows it. Marked (below 0) to take its value from the points beside it
         if (behind > 0.25 * float(p.rays)) {
             out[id * 2] = -1 - open;
@@ -360,8 +362,8 @@ bool Baker::Bake(const std::vector<std::pair<Mesh*, uint32_t>>& batch, const Set
         uint32_t rays;
         float radius, eps, layer, layer_cos, inset;
         uint32_t lamps;
-        float fitting, gap, gain;
-    } params{how.rays, kRadius, kEps, kLayer, kLayerCos, kInset, lamp_count_, kFitting, kLampGap, kLampGain};
+        float fitting, gap, gain, buried_within;
+    } params{how.rays, kRadius, kEps, kLayer, kLayerCos, kInset, lamp_count_, kFitting, kLampGap, kLampGain, kBuriedWithin};
     const size_t per = size_t(std::max<uint64_t>(1, kRaysPerBuffer / how.rays));
     for (size_t at = 0; at < pts.size(); at += per) {
         const size_t n = std::min(per, pts.size() - at);
@@ -390,6 +392,8 @@ bool Baker::Bake(const std::vector<std::pair<Mesh*, uint32_t>>& batch, const Set
     size_t at = 0;
     std::vector<std::pair<size_t, float>> filled;
     std::vector<float> open, lamp;
+    Settings lamp_fit = how;  // held twice as close: the boost the game may give it magnifies a coarse grid's error
+    lamp_fit.keep_rms /= 2, lamp_fit.keep_max /= 2;
     for (auto& [m, first] : batch) {
         m->values.clear();
         m->lit.assign(m->grid.size(), 0);
@@ -402,17 +406,18 @@ bool Baker::Bake(const std::vector<std::pair<Mesh*, uint32_t>>& batch, const Set
             for (size_t i = 0; i < count; i++) {
                 open[i] = v[(at + i) * 2];
                 lamp[i] = v[(at + i) * 2 + 1];
-                reached = reached || (open[i] >= 0 && lamp[i] * 255.0f >= 2.0f);
-                if (open[i] < 0) lamp[i] = -1 - lamp[i];  // a buried point's lamp light too comes from beside it
+                reached = reached || lamp[i] * 255.0f >= 2.0f;
             }
             at += count;
             stats.buried += FillBuried(open.data(), k, filled);
-            FillBuried(lamp.data(), k, filled);
+            // the lamps' light stays as traced, buried points' too: each is its own ray's answer. Filled from beside them
+            // as the occlusion is, a tunnel's road (much of it marked buried under a ceiling seen from behind) took one
+            // point's light across a whole triangle, in hard edged wedges
             int step = 1;
             if (how.keep_rms > 0)
                 for (uint32_t n : kSteps) {  // fewest first
                     if (int(n) >= k) break;
-                    if (k % int(n) == 0 && Fits(open.data(), k, k / int(n), how) && (!reached || Fits(lamp.data(), k, k / int(n), how))) {
+                    if (k % int(n) == 0 && Fits(open.data(), k, k / int(n), how) && (!reached || Fits(lamp.data(), k, k / int(n), lamp_fit))) {
                         step = k / int(n);
                         break;
                     }
