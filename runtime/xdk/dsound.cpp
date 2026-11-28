@@ -4,7 +4,10 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
+#include <filesystem>
+#include <string>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -309,6 +312,82 @@ float BinGain(uint32_t b) {
     return 1.0f / float(1u << std::clamp(h, 0, 7));
 }
 bool FxTaken(uint32_t b) { return b < 32 && (g_fx_taken >> b) & 1; }
+
+// XBE_DSOUND_FX_WAV=name (testing): for each bin an FX-in voice plays, beside the executable unless a path,
+//   name_b<bin>.wav  32 bit float stereo at kRate: left the bin as the voices mixed it, right after the image's effect
+//   name_b<bin>.csv  a line a mixer block: its first sample's time, frames, the voices sending to the bin and their summed
+//                    send gain, the most any of them also plays dry (its own speaker bins: a clean copy beside the
+//                    effect's), the bin's peak and RMS before and after, the jump into the block's first sample and
+//                    the largest step inside it (before and after), the FX-in voice's left and right gain and reverb send
+//   name_voices.txt  once a second, every voice sending to such a bin: its rate, frequency, step, send and dry gains
+struct FxCapture {
+    FILE* wav = nullptr;
+    FILE* csv = nullptr;
+    uint32_t bytes = 0;
+    float last_in = 0, last_out = 0;
+    uint32_t senders = 0;
+    float send_sum = 0, dry_max = 0, fxin_l = 0, fxin_r = 0, fxin_rv = 0;
+};
+const char* FxCaptureName() {
+    static const char* name = [] {
+        const char* e = std::getenv("XBE_DSOUND_FX_WAV");
+        return e && *e ? e : nullptr;
+    }();
+    return name;
+}
+std::filesystem::path CapturePath(const std::string& file) {
+    std::filesystem::path p = file;
+    return p.is_relative() ? app::ExeDir() / p : p;
+}
+FxCapture g_fx_cap[32];
+uint64_t g_fx_cap_time = 0;  // output frames mixed so far
+FILE* g_fx_cap_voices = nullptr;
+void FxCaptureWrite(uint32_t b, const float* pre, const float* post, uint32_t frames) {
+    FxCapture& c = g_fx_cap[b];
+    if (!c.wav) {
+        const std::string base = std::string(FxCaptureName()) + "_b" + std::to_string(b);
+        c.wav = std::fopen(CapturePath(base + ".wav").string().c_str(), "wb");
+        c.csv = std::fopen(CapturePath(base + ".csv").string().c_str(), "w");
+        if (!c.wav || !c.csv) return;
+        std::fprintf(c.csv, "time,frames,senders,send_sum,dry_max,pre_peak,pre_rms,post_peak,post_rms,pre_jump,pre_step,"
+                            "post_jump,post_step,fxin_l,fxin_r,fxin_reverb\n");
+        LOGR("dsound: capturing mix bin %u before and after its effect to %s.wav and .csv", b, CapturePath(base).string().c_str());
+    }
+    std::vector<float> st(size_t(frames) * 2);
+    double e0 = 0, e1 = 0;
+    float p0 = 0, p1 = 0, s0 = 0, s1 = 0;
+    for (uint32_t i = 0; i < frames; i++) {
+        st[i * 2] = pre[i], st[i * 2 + 1] = post[i];
+        e0 += double(pre[i]) * pre[i], e1 += double(post[i]) * post[i];
+        p0 = std::max(p0, std::fabs(pre[i])), p1 = std::max(p1, std::fabs(post[i]));
+        if (i) s0 = std::max(s0, std::fabs(pre[i] - pre[i - 1])), s1 = std::max(s1, std::fabs(post[i] - post[i - 1]));
+    }
+    const float j0 = frames ? std::fabs(pre[0] - c.last_in) : 0, j1 = frames ? std::fabs(post[0] - c.last_out) : 0;
+    if (frames) c.last_in = pre[frames - 1], c.last_out = post[frames - 1];
+    std::fseek(c.wav, 44 + long(c.bytes), SEEK_SET);
+    std::fwrite(st.data(), 4, st.size(), c.wav);
+    c.bytes += uint32_t(st.size() * 4);
+    auto u32 = [](uint8_t* p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = uint8_t(v >> (8 * i)); };
+    uint8_t h[44] = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 16, 0, 0, 0, 3, 0, 2, 0};
+    u32(h + 4, 36 + c.bytes);
+    u32(h + 24, audio::kRate);
+    u32(h + 28, audio::kRate * 8);
+    h[32] = 8, h[34] = 32;
+    std::memcpy(h + 36, "data", 4);
+    u32(h + 40, c.bytes);
+    std::fseek(c.wav, 0, SEEK_SET);
+    std::fwrite(h, 1, 44, c.wav);
+    const double n = std::max<uint32_t>(frames, 1);
+    std::fprintf(c.csv, "%llu,%u,%u,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n",
+                 (unsigned long long)g_fx_cap_time, frames, c.senders, c.send_sum, c.dry_max, p0, std::sqrt(e0 / n), p1,
+                 std::sqrt(e1 / n), j0, s0, j1, s1, c.fxin_l, c.fxin_r, c.fxin_rv);
+    static uint64_t flushed = 0;
+    if (g_fx_cap_time - flushed >= audio::kRate) {
+        flushed = g_fx_cap_time;
+        std::fflush(c.wav);
+        std::fflush(c.csv);
+    }
+}
 // a voice's sample between two of its frames: 4 point, 3rd order Hermite (Catmull-Rom) through the frames before and
 // after, which pass much less of the images and aliases a pitched voice makes than a straight line between the two.
 // XBE_DSOUND_LINEAR=1: the straight line, as before.
@@ -650,6 +729,20 @@ void Render(float* out, uint32_t frames) {
             if (v.fxin >= 0 && v.fxin < 32 && !v.stopped) g_fx_taken |= 1u << v.fxin;
     for (uint32_t b = 0; b < 32; b++)
         if (FxTaken(b)) g_fx_in[b].assign(frames, 0.0f);
+    const bool capture = g_fx_taken && FxCaptureName();
+    static uint64_t voices_listed = 0;
+    const bool list_voices = capture && g_fx_cap_time - voices_listed >= audio::kRate;
+    if (list_voices) {
+        voices_listed = g_fx_cap_time;
+        if (!g_fx_cap_voices)
+            g_fx_cap_voices = std::fopen(CapturePath(std::string(FxCaptureName()) + "_voices.txt").string().c_str(), "w");
+        if (g_fx_cap_voices) std::fprintf(g_fx_cap_voices, "t %.2f s\n", double(g_fx_cap_time) / audio::kRate);
+    }
+    if (capture)
+        for (uint32_t b = 0; b < 32; b++) {
+            FxCapture& c = g_fx_cap[b];
+            c.senders = 0, c.send_sum = c.dry_max = c.fxin_l = c.fxin_r = c.fxin_rv = 0;
+        }
     for (auto& [obj, v] : g_voices) {
         if (v.fxin >= 0) continue;  // mixed from its bin below
         if (v.paused || v.sync || (!v.stream && !v.playing && !v.tail)) continue;
@@ -675,6 +768,24 @@ void Render(float* out, uint32_t frames) {
             fxs |= fx0[k] > 0;
             if (!FxTaken(v.bin[k])) fx0[k] = fx1[k] = 0;
             v.fx_was[k] = fx1[k];
+        }
+        if (capture && nfx) {
+            float dry = 0;
+            for (uint32_t c = 0; c < kMixChannels; c++) dry = std::max({dry, g[c][0], g[c][1]});
+            for (uint32_t k = 0; k < slots; k++)
+                if (fx1[k] > 0) {
+                    FxCapture& c = g_fx_cap[v.bin[k]];
+                    c.senders++, c.send_sum += fx1[k], c.dry_max = std::max(c.dry_max, dry);
+                }
+            if (list_voices && g_fx_cap_voices) {
+                std::string sends;
+                for (uint32_t k = 0; k < slots; k++)
+                    if (fx1[k] > 0) sends += " b" + std::to_string(v.bin[k]) + ":" + std::to_string(fx1[k]);
+                std::fprintf(g_fx_cap_voices, "  %08X tag %X %u ch %u Hz freq %u step %.3f%s%s dry %.4f/%.4f%s\n", obj, v.tag,
+                             v.channels, v.rate, v.freq, double(v.freq ? v.freq : v.rate) / audio::kRate,
+                             v.stream ? " stream" : "", sends.c_str(), g[0][0], g[0][1],
+                             v.filtered ? (" lowpass mix " + std::to_string(v.lp_mix_to)).c_str() : "");
+            }
         }
         v.mixed_in = block;
         const bool ending = !v.stream && !v.playing;  // stopped: its tail
@@ -810,6 +921,10 @@ void Render(float* out, uint32_t frames) {
     if (g_fx_taken) {
         // the image's effects that work an FX-in voice's bin in place, in their order, then each FX-in voice plays its
         // bin through its own levels and reverb send, gliding from the last block's as the other voices do
+        std::vector<float> pre[32];
+        if (capture)
+            for (uint32_t b = 0; b < 32; b++)
+                if (FxTaken(b)) pre[b] = g_fx_in[b];
         for (uint32_t e = 0; e < g_effects.size(); e++) {
             FxEffect& fx = g_effects[e];
             if (fx.in < 0 || fx.in != fx.out || !FxTaken(uint32_t(fx.in)) || !app::kGame.dsp_effect) continue;
@@ -826,6 +941,10 @@ void Render(float* out, uint32_t frames) {
             v.reverb_was = rv;
             v.mixed_in = block;
             const float* x = g_fx_in[v.fxin].data();
+            if (capture) {
+                FxCapture& c = g_fx_cap[v.fxin];
+                c.fxin_l = g[0][0], c.fxin_r = g[0][1], c.fxin_rv = rv;
+            }
             for (uint32_t i = 0; i < frames; i++) {
                 const float w = fresh ? std::min(1.0f, float(i + 1) / kFadeIn) : float(i + 1) / float(frames);
                 out[i * 2] += x[i] * (g0[0][0] + (g[0][0] - g0[0][0]) * w);
@@ -833,7 +952,11 @@ void Render(float* out, uint32_t frames) {
                 if (reverb && (rv > 0 || rv0 > 0)) g_reverb_in[i] += x[i] * (rv0 + (rv - rv0) * w);
             }
         }
+        if (capture)
+            for (uint32_t b = 0; b < 32; b++)
+                if (FxTaken(b) && pre[b].size() == frames) FxCaptureWrite(b, pre[b].data(), g_fx_in[b].data(), frames);
     }
+    g_fx_cap_time += frames;
     if (reverb) {
         // XBE_DSOUND_LOG: the reverb's input and what it adds, against the dry mix, every 5 s
         static double in2 = 0, dry2 = 0, wet2 = 0;
