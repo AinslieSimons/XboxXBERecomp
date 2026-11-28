@@ -906,7 +906,7 @@ uint32_t NewBuffer(uint32_t desc, uint32_t out, uint32_t caller = 0) {
     v.headroom = DefaultHeadroom(flags);
     if (flags & 0x100000) {  // DSBCAPS_FXIN: its input is a mix bin (DSBUFFERDESC dwInputMixBin)
         v.fxin = int(R32(desc + 20) & 31);
-        LOG_FIRST(16, "dsound: FX-in buffer %08X plays mix bin %d", obj, v.fxin);
+        LOGR_FIRST(16, "dsound: FX-in buffer %08X plays mix bin %d", obj, v.fxin);
     }
     if (bytes) {
         v.data = v.owned = mem::AllocContiguous(bytes, 0, 0xFFFFFFFF, 4);
@@ -1166,6 +1166,7 @@ static uint32_t EffectsDesc(const std::vector<uint8_t>& img, const char* name) {
             fx.out = bin_of(fx.state[6], 0xC00) >= 0 ? bin_of(fx.state[6], 0xC00) : bin_of(fx.state[6], 0x1400);
         }
         if (DsoundLog()) LOGI("dsound: effect %u: %zu state words, bin %d in, %d out", i, fx.state.size(), fx.in, fx.out);
+        if (fx.in >= 0 && fx.in == fx.out) LOGR("dsound: effect %u works mix bin %d in place (%zu state words)", i, fx.in, fx.state.size());
         for (int k = 0; k < 4; k++) {
             uint32_t size = u32(m + k * 8 + 4);
             uint32_t seg = mem::AllocSystem(std::max(size, 0x40u));
