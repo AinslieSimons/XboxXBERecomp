@@ -14,6 +14,20 @@ struct I3dl2 {
     float reverb_delay = 0.011f, diffusion = 100, density = 100, hf_reference = 5000;
 };
 
+// a street around the listener, as a title measures it: early reflections placed by its walls and a late tail set by its
+// shape, in place of the preset's fixed early taps and its decay, level and delay (the preset's room level, high cut and
+// diffusion stay). Taps glide to new delays and gains, so walls passing by slide rather than click
+struct Street {
+    static constexpr int kMaxTaps = 24;
+    bool on = false;
+    int taps = 0;
+    float delay[kMaxTaps] = {};  // seconds after the sound
+    float gain[kMaxTaps] = {};   // linear, on the reverb's input after the room level
+    float pan[kMaxTaps] = {};    // -1 left, 0 both, 1 right
+    float decay = 1, decay_hf = 0.8f, reverb_delay = 0.03f;
+    int32_t reverb = -1000;      // the late tail's level, mB
+};
+
 // The APU's I3DL2 reverb (an effect in the title's DSP image, fed by mix bin 10) done on the host: the room level and
 // its high cut, early reflections after reflections_delay, and late reverb after reverb_delay more from a feedback delay
 // network whose lines decay in decay seconds (decay x decay_hf at hf_reference). Mono in, stereo out, at kRate.
@@ -21,10 +35,17 @@ class Reverb {
 public:
     Reverb();
     void Set(const I3dl2& p);
+    void SetStreet(const Street& s);  // s.on false: the preset's own taps and tail again
     // adds the reverb of in (frames samples) to out (interleaved stereo)
     void Process(const float* in, float* out, uint32_t frames);
 
 private:
+    void Apply();
+    I3dl2 base_;
+    Street street_;
+    float tap_d_[Street::kMaxTaps] = {}, tap_g_[Street::kMaxTaps] = {};  // the street taps now (delay in frames, gain)
+    float tap_dt_[Street::kMaxTaps] = {}, tap_gt_[Street::kMaxTaps] = {}, tap_l_[Street::kMaxTaps] = {}, tap_r_[Street::kMaxTaps] = {};
+    float street_now_ = 0;  // 0 the preset's taps, 1 the street's: a crossfade when the street mode turns on or off
     static constexpr int kLines = 8, kTaps = 6, kDiffusers = 4;
     std::vector<float> pre_;  // the input, for the reflections' and the late reverb's delays
     uint32_t pre_at_ = 0;

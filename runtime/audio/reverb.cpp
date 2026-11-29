@@ -40,6 +40,34 @@ Reverb::Reverb() {
 }
 
 void Reverb::Set(const I3dl2& p) {
+    base_ = p;
+    Apply();
+}
+
+void Reverb::SetStreet(const Street& st) {
+    const bool was = street_.on;
+    street_ = st;
+    street_.taps = std::clamp(st.taps, 0, Street::kMaxTaps);
+    for (int t = 0; t < Street::kMaxTaps; t++) {
+        const bool used = street_.on && t < street_.taps;
+        const float d = std::clamp(st.delay[t], 0.0f, 0.4f) * float(kRate);
+        tap_gt_[t] = used ? std::max(st.gain[t], 0.0f) : 0.0f;
+        if (used) {
+            if (tap_g_[t] <= 1e-5f) tap_d_[t] = d;  // a tap coming in starts where it belongs
+            tap_dt_[t] = d;
+            const float pn = std::clamp(st.pan[t], -1.0f, 1.0f);
+            tap_l_[t] = std::sqrt(0.5f * (1 - pn)), tap_r_[t] = std::sqrt(0.5f * (1 + pn));
+        }
+    }
+    if (street_.on || was) Apply();
+}
+
+void Reverb::Apply() {
+    I3dl2 p = base_;
+    if (street_.on) {
+        p.decay = street_.decay, p.decay_hf = street_.decay_hf, p.reverb = street_.reverb;
+        p.reverb_delay = street_.reverb_delay, p.reflections_delay = 0;
+    }
     const float decay = std::clamp(p.decay, 0.1f, 20.0f), hf_ratio = std::clamp(p.decay_hf, 0.1f, 2.0f);
     const float hf = std::clamp(p.hf_reference, 20.0f, 20000.0f);
     room_ = Db(std::min(p.room, 0));
@@ -93,6 +121,23 @@ void Reverb::Process(const float* in, float* out, uint32_t frames) {
         for (int t = 0; t < kTaps; t++) (t & 1 ? r : l) += past(taps[t]) * kTapGain[t];
         l *= refl_now_ * tap_norm;
         r *= refl_now_ * tap_norm;
+        // the street's taps, crossfaded with the preset's: each glides to its delay (about 0.25 s) and gain (20 ms)
+        street_now_ += ((street_.on ? 1.0f : 0.0f) - street_now_) * 0.0005f;
+        if (street_now_ > 1e-4f) {
+            l *= 1 - street_now_, r *= 1 - street_now_;
+            float sl = 0, sr = 0;
+            for (int t = 0; t < Street::kMaxTaps; t++) {
+                tap_g_[t] += (tap_gt_[t] - tap_g_[t]) * 0.001f;
+                if (tap_g_[t] <= 1e-5f) continue;
+                tap_d_[t] += (tap_dt_[t] - tap_d_[t]) * (1.0f / 12000);
+                const float d = std::clamp(tap_d_[t], 1.0f, float(n - 2));
+                const uint32_t di = uint32_t(d);
+                const float fr = d - float(di), x = past(di) + (past(di + 1) - past(di)) * fr;
+                sl += x * tap_g_[t] * tap_l_[t];
+                sr += x * tap_g_[t] * tap_r_[t];
+            }
+            l += sl * street_now_, r += sr * street_now_;
+        }
         // the late reverb: its input diffused, then the network
         float x = past(late_delay_);
         for (int d = 0; d < kDiffusers; d++) {

@@ -14,6 +14,9 @@ namespace input {
 struct Pad;
 struct WheelFeel;
 }
+namespace audio {
+struct Street;
+}
 
 // the host side: window, settings
 namespace app {
@@ -224,6 +227,9 @@ struct GameInfo {
     // their count, the voice, its samples for the bin, worked in place, frames), to process each voice alone (PGR2's
     // Smooth engine distortion, which saturates each engine layer apart). Same thread and lock as dsp_effect
     void (*fx_send)(uint32_t effect, int32_t* state, uint32_t words, uint32_t voice, float* samples, uint32_t frames) = nullptr;
+    // the street around the listener for the reverb (audio/reverb.h Street: early reflections by its walls, a tail by its
+    // shape): filled when it has changed since the last call, true then. Polled on the audio thread at each mix
+    bool (*reverb_street)(audio::Street& out) = nullptr;
     // movies step one frame per game frame and the host holds a frame BinkWait says is early (xdk/bink.cpp); off for a
     // title whose movie loop waits on BinkWait itself
     bool bink_frame_hold = true;

@@ -1000,6 +1000,10 @@ void Render(float* out, uint32_t frames) {
             dry.assign(out, out + frames * 2);
             for (uint32_t i = 0; i < frames; i++) in2 += double(g_reverb_in[i]) * g_reverb_in[i];
         }
+        if (app::kGame.reverb_street) {
+            static audio::Street street;
+            if (app::kGame.reverb_street(street)) g_reverb.SetStreet(street);
+        }
         g_reverb.Process(g_reverb_in.data(), out, frames);
         if (log_voices) {
             for (uint32_t i = 0; i < frames * 2; i++) {
