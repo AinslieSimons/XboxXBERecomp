@@ -31,6 +31,7 @@
 #include "app/perf.h"
 #include "core/diag.h"
 #include "core/log.h"
+#include "gpu/world_geometry.h"
 #include "gpu/backend.h"
 #include "gpu/baked_ao.h"
 #include "gpu/vertex.h"
@@ -225,6 +226,7 @@ public:
             perf::NoteCore(1);
         }
         // read before the draw is queued: its indices' own address names it, the queue's copy does not
+        geo::Note(s, prim, start, count, indices);  // the static world's triangles for the CPU (gpu/world_geometry.h), when asked
 #ifdef __APPLE__
         const uint32_t ao = ao::Lookup(s, prim, start, count, indices);
 #else
