@@ -58,6 +58,7 @@ void Reverb::SetStreet(const Street& st) {
             const float pn = std::clamp(st.pan[t], -1.0f, 1.0f);
             tap_l_[t] = std::sqrt(0.5f * (1 - pn)), tap_r_[t] = std::sqrt(0.5f * (1 + pn));
             // the far ear hears it up to 0.6 ms later (the time between the ears, which places a sound more than level)
+            tap_k_[t] = std::clamp(st.dark[t], 0.0f, 0.9f);
             const float itd = 0.0006f * float(kRate) * std::fabs(pn);
             tap_el_[t] = pn > 0 ? itd : 0.0f, tap_er_[t] = pn < 0 ? itd : 0.0f;
         }
@@ -139,8 +140,12 @@ void Reverb::Process(const float* in, float* out, uint32_t frames) {
                     const float fr = d - float(di);
                     return past(di) + (past(di + 1) - past(di)) * fr;
                 };
-                sl += at(tap_el_[t]) * tap_g_[t] * tap_l_[t];
-                sr += at(tap_er_[t]) * tap_g_[t] * tap_r_[t];
+                const float k = tap_k_[t];
+                float* lp = tap_lp_[t];
+                lp[0] = at(tap_el_[t]) * (1 - k) + lp[0] * k;
+                lp[1] = at(tap_er_[t]) * (1 - k) + lp[1] * k;
+                sl += lp[0] * tap_g_[t] * tap_l_[t];
+                sr += lp[1] * tap_g_[t] * tap_r_[t];
             }
             l += sl * street_now_, r += sr * street_now_;
         }

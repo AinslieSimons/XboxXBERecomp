@@ -24,6 +24,7 @@ struct Street {
     float delay[kMaxTaps] = {};  // seconds after the sound
     float gain[kMaxTaps] = {};   // linear, on the reverb's input after the room level
     float pan[kMaxTaps] = {};    // -1 left, 0 both, 1 right
+    float dark[kMaxTaps] = {};   // its high cut, 0 none to 0.9 (a one pole's coefficient: each bounce loses the highs)
     float decay = 1, decay_hf = 0.8f, reverb_delay = 0.03f;
     int32_t reverb = -1000;      // the late tail's level, mB
 };
@@ -45,7 +46,8 @@ private:
     Street street_;
     float tap_d_[Street::kMaxTaps] = {}, tap_g_[Street::kMaxTaps] = {};  // the street taps now (delay in frames, gain)
     float tap_dt_[Street::kMaxTaps] = {}, tap_gt_[Street::kMaxTaps] = {}, tap_l_[Street::kMaxTaps] = {}, tap_r_[Street::kMaxTaps] = {};
-    float tap_el_[Street::kMaxTaps] = {}, tap_er_[Street::kMaxTaps] = {};  // each ear's extra delay (frames): the far ear later
+    float tap_el_[Street::kMaxTaps] = {}, tap_er_[Street::kMaxTaps] = {};
+    float tap_k_[Street::kMaxTaps] = {}, tap_lp_[Street::kMaxTaps][2] = {};  // the high cut and its state per ear  // each ear's extra delay (frames): the far ear later
     float street_now_ = 0;  // 0 the preset's taps, 1 the street's: a crossfade when the street mode turns on or off
     static constexpr int kLines = 8, kTaps = 6, kDiffusers = 4;
     std::vector<float> pre_;  // the input, for the reflections' and the late reverb's delays
