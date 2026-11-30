@@ -37,6 +37,7 @@ Reverb::Reverb() {
     for (int i = 0; i < kLines; i++) line_[i].assign(kLineLen[i] + 1, 0.0f);
     for (int i = 0; i < kDiffusers; i++) diff_[i].assign(kDiffLen[i], 0.0f);
     Set(I3dl2{});
+    late_at_ = float(late_delay_);
 }
 
 void Reverb::Set(const I3dl2& p) {
@@ -56,11 +57,12 @@ void Reverb::SetStreet(const Street& st) {
             if (tap_g_[t] <= 1e-5f) tap_d_[t] = d;  // a tap coming in starts where it belongs
             tap_dt_[t] = d;
             const float pn = std::clamp(st.pan[t], -1.0f, 1.0f);
-            tap_l_[t] = std::sqrt(0.5f * (1 - pn)), tap_r_[t] = std::sqrt(0.5f * (1 + pn));
+            tap_lt_[t] = std::sqrt(0.5f * (1 - pn)), tap_rt_[t] = std::sqrt(0.5f * (1 + pn));
             // the far ear hears it up to 0.6 ms later (the time between the ears, which places a sound more than level)
-            tap_k_[t] = std::clamp(st.dark[t], 0.0f, 0.9f);
             const float itd = 0.0006f * float(kRate) * std::fabs(pn);
-            tap_el_[t] = pn > 0 ? itd : 0.0f, tap_er_[t] = pn < 0 ? itd : 0.0f;
+            tap_elt_[t] = pn > 0 ? itd : 0.0f, tap_ert_[t] = pn < 0 ? itd : 0.0f;
+            if (tap_g_[t] <= 1e-5f) tap_l_[t] = tap_lt_[t], tap_r_[t] = tap_rt_[t], tap_el_[t] = tap_elt_[t], tap_er_[t] = tap_ert_[t];
+            tap_k_[t] = std::clamp(st.dark[t], 0.0f, 0.9f);
         }
     }
     if (street_.on || was) Apply();
@@ -134,6 +136,8 @@ void Reverb::Process(const float* in, float* out, uint32_t frames) {
                 tap_g_[t] += (tap_gt_[t] - tap_g_[t]) * 0.001f;
                 if (tap_g_[t] <= 1e-5f) continue;
                 tap_d_[t] += (tap_dt_[t] - tap_d_[t]) * (1.0f / 12000);
+                tap_l_[t] += (tap_lt_[t] - tap_l_[t]) * 0.001f, tap_r_[t] += (tap_rt_[t] - tap_r_[t]) * 0.001f;
+                tap_el_[t] += (tap_elt_[t] - tap_el_[t]) * 0.001f, tap_er_[t] += (tap_ert_[t] - tap_er_[t]) * 0.001f;
                 auto at = [&](float extra) {
                     const float d = std::clamp(tap_d_[t] + extra, 1.0f, float(n - 2));
                     const uint32_t di = uint32_t(d);
@@ -150,7 +154,15 @@ void Reverb::Process(const float* in, float* out, uint32_t frames) {
             l += sl * street_now_, r += sr * street_now_;
         }
         // the late reverb: its input diffused, then the network
-        float x = past(late_delay_);
+        // a small move (the street's) glides, a large one (a new preset) is taken at once as before
+        const float late_to = float(late_delay_);
+        late_at_ = std::fabs(late_to - late_at_) > 0.02f * float(kRate) ? late_to : late_at_ + (late_to - late_at_) * (1.0f / 12000);
+        float x;
+        {
+            const float d = std::clamp(late_at_, 0.0f, float(n - 2));
+            const uint32_t di = uint32_t(d);
+            x = past(di) + (past(di + 1) - past(di)) * (d - float(di));
+        }
         for (int d = 0; d < kDiffusers; d++) {
             float& z = diff_[d][diff_at_[d]];
             const float y = z - diff_coef_ * x;
