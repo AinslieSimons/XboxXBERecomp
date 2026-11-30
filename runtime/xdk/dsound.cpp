@@ -256,6 +256,10 @@ struct Voice {
     float lp_g = 0, lp_k = 1, lp_g_to = 0, lp_k_to = 1;
     float lp_mix = 0, lp_mix_to = 0;      // 0 the voice as it is, 1 filtered
     float lp_s[6][2] = {};
+    // the parametric EQ (modes 2 and 3): a peak or dip, y = x + G band(x), band the unit peak band pass
+    bool eq = false;                      // SetFilter has turned it on at some time
+    float eq_g = 0, eq_k = 1, eq_g_to = 0, eq_k_to = 1, eq_gain = 0, eq_gain_to = 0;
+    float eq_s[6][2] = {};
     // Levels change between the mixer's blocks, so a voice starting, stopping or moving its level at once steps the
     // waveform at a block's first sample, which crackles when many loud effects come and go (live, 1024 frame blocks).
     // The APU ramps such changes; here a voice glides from the levels it was mixed at last (g_was, mixed_in), a new one
@@ -620,18 +624,34 @@ void Levels(Voice& v, float g[kMixChannels][2], float* reverb = nullptr) {
 // DSFILTERDESC: mode, Q coefficient, 4 coefficients. The APU's DLS2 low pass (modes 1 and 3) takes its cutoff as
 // FC = 4096 log2(2 sin(pi f / 48000)), 16 bits signed (0 is 8 kHz), and its resonance as K = 32768 10^(-Q / 20), Q the
 // peak in dB at the cutoff; PGR2 works both out itself (0x126E40, 0x126EA0). The parametric EQ (mode 2, MULTI's second
-// section) is not reproduced: PGR2 leaves its gain at 0, which is flat, and anything else is logged once.
+// section): coefficient 2 its centre in the same FC form, coefficient 3 its gain, the Q coefficient its Q. PGR2 builds
+// them at 0x126F80 from a sound's own settings (frequency, gain g, Q): the gain word 16383 g for g >= 0, else
+// 0xC000 - 8192 g, read here as a signed 2.14 fraction G, the peak 1 + G (0x3FFF about +6 dB, 0xC000 a full dip); Q 0
+// as 0.7. The APU's own curve is not documented, so the shape is a stand-in (an SVF peak); PGR2's one use (two sounds,
+// G 0.6 at about 300 Hz, Q 1) is a +4 dB low mid lift.
 void SetFilter(Voice& v, uint32_t desc) {
     const uint32_t mode = desc ? R32(desc) : 0, q = desc ? R32(desc + 4) : 0;
     uint32_t c[4] = {};
     for (int i = 0; i < 4 && desc; i++) c[i] = R32(desc + 8 + i * 4);
-    if ((mode == 2 && (c[3] & 0xFFFF)) || (mode == 3 && (c[3] & 0xFFFF)))
-        LOG_FIRST(4, "dsound: filter %08X mode %u: its EQ (FC %04X gain %04X Q %u) is not reproduced", v.obj, mode, c[2] & 0xFFFF,
-                  c[3] & 0xFFFF, q);
     static const bool off = [] {  // XBE_DSOUND_NO_FILTER=1: voices unfiltered, as before (to compare)
         const char* e = std::getenv("XBE_DSOUND_NO_FILTER");
         return e && *e && *e != '0';
     }();
+    auto tan_of = [](uint32_t word) {  // the FC form to tan(pi fc / fs)
+        const float f = std::min(1.0f, std::exp2(float(int16_t(word & 0xFFFF)) / 4096.0f));  // 2 sin(pi fc / fs)
+        return std::tan(3.14159265f * std::min(0.49f, std::asin(f / 2) / 3.14159265f));
+    };
+    const bool eq = !off && (mode == 2 || mode == 3) && (c[3] & 0xFFFF);
+    if (eq) {
+        LOG_FIRST(4, "dsound: filter %08X mode %u: EQ at FC %04X gain %04X Q %u", v.obj, mode, c[2] & 0xFFFF, c[3] & 0xFFFF, q);
+        v.eq_gain_to = std::clamp(float(int16_t(c[3] & 0xFFFF)) / 16384.0f, -1.0f, 1.0f);
+        v.eq_g_to = tan_of(c[2]);
+        v.eq_k_to = 1 / (q ? std::min(float(q), 20.0f) : 0.7f);
+        if (!v.eq) v.eq_g = v.eq_g_to, v.eq_k = v.eq_k_to, v.eq_gain = 0;  // the first tuning at once, its gain fading in
+        v.eq = true;
+    } else {
+        v.eq_gain_to = 0;  // fades out; the section keeps its last tuning
+    }
     const bool on = !off && (mode == 1 || mode == 3);
     v.lp_mix_to = on ? 1.0f : 0.0f;
     if (!on) return;  // fades out; the filter keeps its last tuning
@@ -900,7 +920,7 @@ void Render(float* out, uint32_t frames) {
             const float fade = ending ? float(v.tail--) / kFadeOut : 1.0f;
             float t = float(v.pos - f), l = 0, r = 0, mono = 0;
             for (uint32_t c = 0; c < nch; c++) {
-                if (g[c][0] == 0 && g[c][1] == 0 && g0[c][0] == 0 && g0[c][1] == 0 && !v.filtered && !sends && !fxs) continue;  // a filter keeps running, so it never resumes stale
+                if (g[c][0] == 0 && g[c][1] == 0 && g0[c][0] == 0 && g0[c][1] == 0 && !v.filtered && !v.eq && !sends && !fxs) continue;  // a filter keeps running, so it never resumes stale
                 float a = Sample(v, from, at, int(c)), a1 = Sample(v, next_from, next, int(c));
                 if (linear) {
                     a += (a1 - a) * t;
@@ -917,6 +937,14 @@ void Render(float* out, uint32_t frames) {
                     s[1] = 2 * v2 - s[1];
                     a += (v2 - a) * v.lp_mix;
                 }
+                if (v.eq) {  // the same form's band pass, k v1 its unit peak
+                    const float a1 = 1 / (1 + v.eq_g * (v.eq_g + v.eq_k)), a2 = v.eq_g * a1, a3 = v.eq_g * a2;
+                    float* s = v.eq_s[c];
+                    float v3 = a - s[1], v1 = a1 * s[0] + a2 * v3, v2 = s[1] + a2 * s[0] + a3 * v3;
+                    s[0] = 2 * v1 - s[0];
+                    s[1] = 2 * v2 - s[1];
+                    a += v.eq_gain * v.eq_k * v1;
+                }
                 if (fxs)
                     for (uint32_t k = 0; k < slots; k++)
                         if (fxc[k] == c && (fx0[k] > 0 || fx1[k] > 0))
@@ -930,6 +958,12 @@ void Render(float* out, uint32_t frames) {
                 v.lp_k += (v.lp_k_to - v.lp_k) * 0.01f;
                 v.lp_mix = v.lp_mix_to > v.lp_mix ? std::min(v.lp_mix_to, v.lp_mix + 1.0f / 240)
                                                   : std::max(v.lp_mix_to, v.lp_mix - 1.0f / 240);
+            }
+            if (v.eq) {
+                v.eq_g += (v.eq_g_to - v.eq_g) * 0.01f;
+                v.eq_k += (v.eq_k_to - v.eq_k) * 0.01f;
+                v.eq_gain = v.eq_gain_to > v.eq_gain ? std::min(v.eq_gain_to, v.eq_gain + 1.0f / 240)
+                                                     : std::max(v.eq_gain_to, v.eq_gain - 1.0f / 240);
             }
             out[i * 2] += l;
             out[i * 2 + 1] += r;
