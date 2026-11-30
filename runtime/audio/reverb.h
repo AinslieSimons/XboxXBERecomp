@@ -45,6 +45,7 @@ private:
     Street street_;
     float tap_d_[Street::kMaxTaps] = {}, tap_g_[Street::kMaxTaps] = {};  // the street taps now (delay in frames, gain)
     float tap_dt_[Street::kMaxTaps] = {}, tap_gt_[Street::kMaxTaps] = {}, tap_l_[Street::kMaxTaps] = {}, tap_r_[Street::kMaxTaps] = {};
+    float tap_el_[Street::kMaxTaps] = {}, tap_er_[Street::kMaxTaps] = {};  // each ear's extra delay (frames): the far ear later
     float street_now_ = 0;  // 0 the preset's taps, 1 the street's: a crossfade when the street mode turns on or off
     static constexpr int kLines = 8, kTaps = 6, kDiffusers = 4;
     std::vector<float> pre_;  // the input, for the reflections' and the late reverb's delays
