@@ -5,6 +5,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <string>
@@ -277,6 +278,47 @@ struct Done {
 };
 
 std::recursive_mutex g_lock;
+// T9's measure: how long the title's calls wait for g_lock (the mixer holds it for each whole block), and how long a
+// block holds it. Logged every 5 s with XBE_DSOUND_LOG (Render).
+struct LockStats {
+    std::atomic<uint64_t> calls{0}, waited{0}, wait_ns{0}, wait_max_ns{0}, hold_ns{0}, hold_max_ns{0}, long_holds{0};
+    uint64_t blocks = 0, held_ns = 0, held_max_ns = 0, render_wait_max_ns = 0;  // the mixer's thread only
+};
+LockStats g_lock_stats;
+std::atomic<int> g_lock_waiters{0};  // the title's calls waiting for g_lock now: the mixer lets them in between pieces
+uint64_t SteadyNs() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+// g_lock for a call from the title: taken at once if free (or held by this thread), else timed
+class GuestLock {
+public:
+    GuestLock() : l_(g_lock, std::try_to_lock) {
+        g_lock_stats.calls.fetch_add(1, std::memory_order_relaxed);
+        if (l_.owns_lock()) return;
+        const uint64_t t0 = SteadyNs();
+        g_lock_waiters.fetch_add(1, std::memory_order_relaxed);
+        l_.lock();
+        g_lock_waiters.fetch_sub(1, std::memory_order_relaxed);
+        const uint64_t ns = SteadyNs() - t0;
+        g_lock_stats.waited.fetch_add(1, std::memory_order_relaxed);
+        g_lock_stats.wait_ns.fetch_add(ns, std::memory_order_relaxed);
+        uint64_t m = g_lock_stats.wait_max_ns.load(std::memory_order_relaxed);
+        while (ns > m && !g_lock_stats.wait_max_ns.compare_exchange_weak(m, ns, std::memory_order_relaxed)) {}
+        got_ = SteadyNs();
+    }
+    // how long the call held it (a nested one counts inside its outer one too)
+    ~GuestLock() {
+        const uint64_t ns = SteadyNs() - got_;
+        g_lock_stats.hold_ns.fetch_add(ns, std::memory_order_relaxed);
+        if (ns > 200000) g_lock_stats.long_holds.fetch_add(1, std::memory_order_relaxed);
+        uint64_t m = g_lock_stats.hold_max_ns.load(std::memory_order_relaxed);
+        while (ns > m && !g_lock_stats.hold_max_ns.compare_exchange_weak(m, ns, std::memory_order_relaxed)) {}
+    }
+
+private:
+    std::unique_lock<std::recursive_mutex> l_;
+    uint64_t got_ = SteadyNs();
+};
 std::map<uint32_t, Voice> g_voices;
 float g_listener[3] = {}, g_front[3] = {0, 0, 1}, g_top[3] = {0, 1, 0};
 // mix bin 10 (DSMIXBIN_I3DL2): the APU's I3DL2 reverb, on the host (audio/reverb.cpp), set by IDirectSound_SetI3DL2Listener.
@@ -316,6 +358,19 @@ float BinGain(uint32_t b) {
     return 1.0f / float(1u << std::clamp(h, 0, 7));
 }
 bool FxTaken(uint32_t b) { return b < 32 && (g_fx_taken >> b) & 1; }
+
+// The engine cut-out watch (always on, a line only when it trips): an FX-in voice's bin fed by voices that sound, but
+// nothing of it reaching the speakers for 0.3 s (the voice paused or held, its levels at nothing, or the effect's
+// output silent), or its senders sending yet feeding silence. The line gives the FX-in voice's state and its senders',
+// and another when it is heard again, so a run that hits the cut-out says why without anyone timing it.
+struct FxWatch {
+    uint32_t senders = 0;
+    float send_sum = 0, pre_rms = 0, post_rms = 0;
+    uint64_t bad_since = 0;  // output frames, 0 heard
+    bool told = false;
+    const char* why = "";
+};
+FxWatch g_fx_watch[32];
 
 // XBE_DSOUND_FX_WAV=name (testing): for each bin an FX-in voice plays, beside the executable unless a path,
 //   name_b<bin>.wav  32 bit float stereo at kRate: left the bin as the voices mixed it, right after the image's effect
@@ -680,9 +735,70 @@ bool DsoundLog() {
     return on;
 }
 
-void Render(float* out, uint32_t frames) {
+void FxWatchCheck(const Voice& v, const float g[kMixChannels][2], float rv) {
+    FxWatch& w = g_fx_watch[v.fxin];
+    constexpr float kSounds = 0.003f;  // about -50 dBFS: a bin carrying an engine
+    const char* why = nullptr;
+    if (w.senders && w.pre_rms > kSounds) {
+        if (v.paused) why = "the FX-in voice is paused";
+        else if (v.sync) why = "the FX-in voice is held for SynchPlayback";
+        else if (g[0][0] + g[0][1] < 0.01f) why = "the FX-in voice's levels are at nothing";
+        else if (w.post_rms < w.pre_rms * 0.001f) why = "the effect's output is silent";
+    } else if (w.senders && w.send_sum > 0.05f && w.pre_rms < 1e-5f) {
+        why = "its senders send but feed silence";
+    }
+    const uint64_t now = g_fx_cap_time + 1;
+    static int lines = 0;
+    if (!why) {
+        if (w.told && lines < 200) {
+            lines++;
+            LOGR("dsound: watch: bin %d heard again at %.2f s, after %.2f s (%s)", v.fxin, double(now) / audio::kRate,
+                 double(now - w.bad_since) / audio::kRate, w.why);
+        }
+        w.bad_since = 0, w.told = false;
+        return;
+    }
+    if (!w.bad_since || std::strcmp(why, w.why) != 0) w.bad_since = now, w.told = false, w.why = why;
+    if (w.told || now - w.bad_since < audio::kRate * 3 / 10 || lines >= 200) return;
+    w.told = true;
+    lines++;
+    char b[2048];
+    int k = std::snprintf(b, sizeof b,
+                          "dsound: watch: bin %d unheard since %.2f s: %s. FX-in %08X %s%s%s%s vol %.3f head %.3f bin gain %.3f "
+                          "levels %.3f/%.3f reverb %.3f 3d %d mode %u at %.1f %.1f %.1f (listener %.1f %.1f %.1f) dist %.1f-%.1f, "
+                          "bins",
+                          v.fxin, double(w.bad_since) / audio::kRate, why, v.obj, v.playing ? "playing" : "not playing",
+                          v.stopped ? " stopped" : "", v.paused ? " paused" : "", v.sync ? " sync" : "", v.volume, v.headroom,
+                          BinGain(uint32_t(v.fxin)), g[0][0], g[0][1], rv, int(v.is3d), v.mode, v.p[0], v.p[1], v.p[2],
+                          g_listener[0], g_listener[1], g_listener[2], v.min_dist, v.max_dist);
+    for (uint32_t i = 0; i < v.nbins && k < int(sizeof b) - 32; i++)
+        k += std::snprintf(b + k, sizeof b - k, " %u:%d", v.bin[i], v.bin_mb[v.bin[i]]);
+    k += std::snprintf(b + k, sizeof b - std::min<size_t>(k, sizeof b), "; bin: %u senders, send %.3f, rms %.4f in, %.4f out; senders:",
+                       w.senders, w.send_sum, w.pre_rms, w.post_rms);
+    for (auto& [obj, s] : g_voices) {
+        if (s.fxin >= 0 || k >= int(sizeof b) - 120) continue;
+        bool to = false;
+        for (uint32_t i = 0; i < std::min<uint32_t>(s.nbins, 8); i++) to |= s.bin[i] == uint32_t(v.fxin) && s.bin_mb[s.bin[i]] > -10000;
+        if (!to || s.paused || s.sync || (!s.stream && !s.playing)) continue;
+        k += std::snprintf(b + k, sizeof b - k, " [%08X tag %X freq %u vol %.3f %s%s]", obj, s.tag, s.freq, s.volume,
+                           s.stream ? "stream" : "buffer", s.filtered ? " filtered" : "");
+    }
+    LOGR("%s", b);
+}
+
+void RenderPiece(float* out, uint32_t frames) {
     std::memset(out, 0, frames * 2 * sizeof(float));
+    const uint64_t asked = SteadyNs();
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+    const uint64_t got = SteadyNs();
+    struct Held {  // the block's time holding the lock, counted as it ends
+        uint64_t got;
+        ~Held() {
+            const uint64_t ns = SteadyNs() - got;
+            g_lock_stats.blocks++, g_lock_stats.held_ns += ns, g_lock_stats.held_max_ns = std::max(g_lock_stats.held_max_ns, ns);
+        }
+    } held{got};
+    g_lock_stats.render_wait_max_ns = std::max(g_lock_stats.render_wait_max_ns, got - asked);
     const bool log_voices = DsoundLog();
     static uint64_t rendered = 0;
     if (log_voices && (rendered += frames) >= uint64_t(audio::kRate) * 5) {
@@ -712,6 +828,21 @@ void Render(float* out, uint32_t frames) {
             }
         }
         LOGR("dsound: %u voices playing, loud:%s", n, top.c_str());  // asked for: in release logs too
+        {
+            LockStats& ls = g_lock_stats;
+            const uint64_t calls = ls.calls.exchange(0), waited = ls.waited.exchange(0), wait_ns = ls.wait_ns.exchange(0),
+                           wait_max = ls.wait_max_ns.exchange(0), hold_ns = ls.hold_ns.exchange(0),
+                           hold_max = ls.hold_max_ns.exchange(0), long_holds = ls.long_holds.exchange(0);
+            LOGR("dsound: lock: %llu title calls, %llu waited (%.2f%%), %.2f ms waiting in all, longest %.3f ms; mixer: %llu "
+                 "pieces of %u frames, held %.3f ms on average, longest %.3f ms, its own longest wait %.3f ms; the title's calls held "
+                 "it %.2f ms in all, longest %.3f ms, %llu over 0.2 ms",
+                 (unsigned long long)calls, (unsigned long long)waited, calls ? 100.0 * double(waited) / double(calls) : 0.0,
+                 double(wait_ns) / 1e6, double(wait_max) / 1e6, (unsigned long long)ls.blocks, frames,
+                 ls.blocks ? double(ls.held_ns) / double(ls.blocks) / 1e6 : 0.0, double(ls.held_max_ns) / 1e6,
+                 double(ls.render_wait_max_ns) / 1e6, double(hold_ns) / 1e6, double(hold_max) / 1e6,
+                 (unsigned long long)long_holds);
+            ls.blocks = ls.held_ns = ls.held_max_ns = ls.render_wait_max_ns = 0;
+        }
         // XBE_DSOUND_LOG=2: every stream holding packets, whatever its level (a stream that plays nothing audible)
         static const bool all = [] {
             const char* e = std::getenv("XBE_DSOUND_LOG");
@@ -765,6 +896,7 @@ void Render(float* out, uint32_t frames) {
             g_fx_cap_voices = std::fopen(CapturePath(std::string(FxCaptureName()) + "_voices.txt").string().c_str(), "w");
         if (g_fx_cap_voices) std::fprintf(g_fx_cap_voices, "t %.2f s\n", double(g_fx_cap_time) / audio::kRate);
     }
+    for (FxWatch& w : g_fx_watch) w.senders = 0, w.send_sum = 0;
     if (capture)
         for (uint32_t b = 0; b < 32; b++) {
             FxCapture& c = g_fx_cap[b];
@@ -808,6 +940,8 @@ void Render(float* out, uint32_t frames) {
             if (!FxTaken(v.bin[k])) fx0[k] = fx1[k] = 0;
             v.fx_was[k] = fx1[k];
         }
+        for (uint32_t k = 0; k < slots && nfx; k++)
+            if (fx1[k] > 0) g_fx_watch[v.bin[k]].senders++, g_fx_watch[v.bin[k]].send_sum += fx1[k];
         if (capture && nfx) {
             float dry = 0;
             for (uint32_t c = 0; c < kMixChannels; c++) dry = std::max({dry, g[c][0], g[c][1]});
@@ -986,15 +1120,29 @@ void Render(float* out, uint32_t frames) {
         if (capture)
             for (uint32_t b = 0; b < 32; b++)
                 if (FxTaken(b)) pre[b] = g_fx_in[b];
+        auto rms = [&](const std::vector<float>& x) {
+            double e = 0;
+            for (uint32_t i = 0; i < frames; i++) e += double(x[i]) * x[i];
+            return float(std::sqrt(e / std::max<uint32_t>(frames, 1)));
+        };
+        for (uint32_t b = 0; b < 32; b++)
+            if (FxTaken(b)) g_fx_watch[b].pre_rms = rms(g_fx_in[b]);
         for (uint32_t e = 0; e < g_effects.size(); e++) {
             FxEffect& fx = g_effects[e];
             if (fx.in < 0 || fx.in != fx.out || !FxTaken(uint32_t(fx.in)) || !app::kGame.dsp_effect) continue;
             app::kGame.dsp_effect(e, fx.state.data(), uint32_t(fx.state.size()), g_fx_in[fx.in].data(), frames);
         }
+        for (uint32_t b = 0; b < 32; b++)
+            if (FxTaken(b)) {
+                const float r = rms(g_fx_in[b]);
+                g_fx_watch[b].post_rms = std::isfinite(r) ? r : 0;
+            }
         for (auto& [obj, v] : g_voices) {
-            if (v.fxin < 0 || !FxTaken(uint32_t(v.fxin)) || v.paused) continue;
+            if (v.fxin < 0 || !FxTaken(uint32_t(v.fxin))) continue;
             float g[kMixChannels][2], rv = 0, g0[kMixChannels][2] = {};
             Levels(v, g, reverb ? &rv : nullptr);
+            FxWatchCheck(v, g, rv);
+            if (v.paused) continue;
             const bool fresh = v.mixed_in + 1 != block;
             const float rv0 = fresh ? 0.0f : v.reverb_was;
             if (!fresh) std::memcpy(g0, v.g_was, sizeof g0);
@@ -1054,6 +1202,29 @@ void Render(float* out, uint32_t frames) {
         }
     }
     for (uint32_t i = 0; i < frames * 2; i++) out[i] = std::clamp(out[i], -1.0f, 1.0f);
+}
+
+// The output's block in pieces of XBE_DSOUND_PIECE frames (default 256; 0 the whole block at once), g_lock taken for
+// each piece alone: the title's calls wait at most a piece's mix rather than the block's (T9: in a full race a 1024
+// frame block held it 2.2 ms on average, and the title's calls waited about 1 ms a block in all, up to 2.5 ms at once).
+// Levels and pitch are read once a piece, so they glide in smaller steps too.
+void Render(float* out, uint32_t frames) {
+    static const uint32_t piece = [] {
+        const char* e = std::getenv("XBE_DSOUND_PIECE");
+        return e && *e ? uint32_t(std::strtoul(e, nullptr, 0)) : 256u;
+    }();
+    if (!piece) return RenderPiece(out, frames);
+    for (uint32_t done = 0; done < frames;) {
+        const uint32_t n = std::min(piece, frames - done);
+        RenderPiece(out + size_t(done) * 2, n);
+        done += n;
+        // a call that came while the piece mixed goes first (a woken thread is slower to take the lock than this one,
+        // which would take it straight back for the next piece): up to 0.1 ms
+        if (done < frames && g_lock_waiters.load(std::memory_order_relaxed) > 0) {
+            const uint64_t t0 = SteadyNs();
+            while (g_lock_waiters.load(std::memory_order_relaxed) > 0 && SteadyNs() - t0 < 100000) std::this_thread::yield();
+        }
+    }
 }
 
 int64_t NowMs() {
@@ -1138,7 +1309,7 @@ void LogVoice(const char* what, const Voice& v, uint32_t flags, uint32_t bytes, 
 }
 
 uint32_t NewBuffer(uint32_t desc, uint32_t out, uint32_t caller = 0) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    GuestLock lock;
     Start();
     uint32_t obj = mem::AllocSystem(0x40);
     std::memset(HostPtr(obj), 0, 0x40);
@@ -1278,7 +1449,7 @@ static void AuditExports() {
 }
 
 HLE_STDCALL(DirectSoundCreate, 3) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    GuestLock lock;
     Start();
     MapSampleCounter();
     if (!g_ds) {
@@ -1299,7 +1470,7 @@ HLE_STDCALL(IDirectSound_GetSpeakerConfig, 2) {
 }
 // (this, effect, offset, data, bytes, flags): kept in the effect's state words for app dsp_effect
 HLE_STDCALL(IDirectSound_SetEffectData, 6) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    GuestLock lock;
     if (a[1] >= g_effects.size() || (a[2] & 3) || !a[3]) return 0;
     std::vector<int32_t>& st = g_effects[a[1]].state;
     const uint32_t first = a[2] / 4, words = a[4] / 4;
@@ -1313,14 +1484,14 @@ HLE_STDCALL(XAudioSetEffectData, 3) { return 0; }
 HLE_STDCALL(IDirectSound_EnableHeadphones, 2) { return 0; }
 // (this, bin, headroom): the APU shifts the bin's sum down by it, kept for the FX-in voices' bins
 HLE_STDCALL(IDirectSound_SetMixBinHeadroom, 3) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    GuestLock lock;
     if (a[1] < 32) g_bin_headroom[a[1]] = int8_t(std::min<uint32_t>(a[2], 7));
     return 0;
 }
 HLE_STDCALL(IDirectSound_CommitDeferredSettings, 1) { return 0; }
 HLE_STDCALL(IDirectSound_SetDopplerFactor, 3) { return 0; }
 HLE_STDCALL(IDirectSound_SetRolloffFactor, 3) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    GuestLock lock;
     g_rolloff = std::max(F32(a[1]), 0.0f);
     return 0;
 }
@@ -1342,7 +1513,7 @@ HLE_STDCALL(IDirectSound_SetI3DL2Listener, 3) {
     p.diffusion = F32(R32(a[1] + 36));
     p.density = F32(R32(a[1] + 40));
     p.hf_reference = F32(R32(a[1] + 44));
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    GuestLock lock;
     static audio::I3dl2 last;
     if (!std::memcmp(&last, &p, sizeof p)) return 0;  // the title sends it every frame
     last = p;
@@ -1353,12 +1524,12 @@ HLE_STDCALL(IDirectSound_SetI3DL2Listener, 3) {
     return 0;
 }
 HLE_STDCALL(IDirectSound_SetPosition, 5) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    GuestLock lock;
     for (int i = 0; i < 3; i++) g_listener[i] = F32(a[1 + i]);
     return 0;
 }
 HLE_STDCALL(IDirectSound_SetOrientation, 8) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    GuestLock lock;
     for (int i = 0; i < 3; i++) {
         g_front[i] = F32(a[1 + i]);
         g_top[i] = F32(a[4 + i]);
@@ -1369,7 +1540,7 @@ HLE_STDCALL(DirectSoundDoWork, 0) {
     g_pumped = NowMs();
     std::vector<Done> done;
     {
-        std::lock_guard<std::recursive_mutex> lock(g_lock);
+        GuestLock lock;
         done.assign(g_done.begin(), g_done.end());
         g_done.clear();
     }
@@ -1378,7 +1549,7 @@ HLE_STDCALL(DirectSoundDoWork, 0) {
 }
 // starts together every voice played or unpaused with the synch playback flag
 HLE_STDCALL(IDirectSound_SynchPlayback, 1) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    GuestLock lock;
     for (auto& [obj, v] : g_voices) v.sync = false;
     return 0;
 }
@@ -1394,7 +1565,7 @@ static uint32_t EffectsDesc(const std::vector<uint8_t>& img, const char* name) {
     uint32_t desc = mem::AllocSystem(8 + std::max(count, 1u) * 32);
     W32(desc, count);
     W32(desc + 4, u32(t + 4));
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    GuestLock lock;
     g_effects.assign(count, {});
     for (uint32_t i = 0; i < count; i++) {
         size_t m = t + 8 + i * 32;
@@ -1468,7 +1639,7 @@ HLE_STDCALL(DirectSoundGetSampleTime, 0) { return SampleTime(); }
 #define BUFFER(name, nargs)                                 \
     static uint32_t buf_##name(Voice& v, const Args& a);    \
     HLE_STDCALL(IDirectSoundBuffer_##name, nargs) {         \
-        std::lock_guard<std::recursive_mutex> lock(g_lock); \
+        GuestLock lock; \
         Voice* v = Find(a[0]);                              \
         return v ? buf_##name(*v, a) : 0x80004005u;         \
     }                                                       \
@@ -1691,7 +1862,7 @@ HLE_STDCALL(IDirectSound_CreateSoundStream, 4) { return NewStream(a[1], a[2], R3
 static uint32_t NewStream(uint32_t desc, uint32_t out, uint32_t caller) {
     XDK_REQUIRE("dsound", XDK_KEY(CDirectSoundStream_Vtable), XDK_KEY(CDirectSoundStream_Vtable2),
                 XDK_DATA(DSound_StreamVtable), XDK_DATA(DSound_StreamVtable2));
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    GuestLock lock;
     Start();
     uint32_t obj = mem::AllocSystem(0x80);
     std::memset(HostPtr(obj), 0, 0x80);
@@ -1719,7 +1890,7 @@ static uint32_t NewStream(uint32_t desc, uint32_t out, uint32_t caller) {
         uint32_t r;                                             \
         std::vector<Done> flushed;                              \
         {                                                       \
-            std::lock_guard<std::recursive_mutex> lock(g_lock); \
+            GuestLock lock; \
             Voice* v = Find(a[0]);                              \
             r = v ? str_##name(*v, a) : 0x80004005u;            \
             flushed.swap(t_flushed);                            \
@@ -1825,14 +1996,14 @@ HLE_STDCALL(IDirectSoundStream_Use3DVoiceData, 2) { return 0; }
 HLE_STDCALL(IDirectSoundStream_Set3DVoiceData, 2) { return 0; }
 HLE_STDCALL(IDirectSoundStream_SetOutputBuffer, 2) { return 0; }  // the voice keeps its own mix bins
 HLE_STDCALL(IDirectSoundStream_SetPitch, 2) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    GuestLock lock;
     Voice* v = Find(a[0]);
     if (!v) return 0x80004005u;
     v->freq = PitchToFreq(int32_t(a[1]));
     return 0;
 }
 HLE_STDCALL(IDirectSoundStream_GetVoiceProperties, 2) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    GuestLock lock;
     Voice* v = Find(a[0]);
     if (!v) return 0x80004005u;
     VoiceProps(*v, a[1]);
