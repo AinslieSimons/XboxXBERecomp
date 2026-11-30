@@ -68,7 +68,7 @@ const char* kCommonTail = R"(    float4 spread[4];
     float4 zclip;  // the depth clip planes
     float4 trace[8];  // kTexTraced
     float4 aoc;  // PixelKey::ao
-    float4 aol;  // PixelKey::ao: the lamps' keep, boost and focus
+    float4 aol;  // PixelKey::ao: the lamps' keep, boost, focus and shadow
     float4 tbox[8];  // kTexTraced: the draw's own boxes
     float4 selfp[3];  // PixelKey::self
     float4 selfm[4];
@@ -562,7 +562,7 @@ float bakedao_grid(const device uchar* val, uint first, uint n, uint r, uint c, 
     if (a + b <= 1) return bakedao_one(val, first, n, r, c) * (1 - a - b) + bakedao_one(val, first, n, r + 1, c) * a + bakedao_one(val, first, n, r, c + 1) * b;
     return bakedao_one(val, first, n, r + 1, c + 1) * (a + b - 1) + bakedao_one(val, first, n, r + 1, c) * (1 - b) + bakedao_one(val, first, n, r, c + 1) * (1 - a);
 }
-float2 bakedao_at(uint prim, float3 bary, bool front, const device uint2* tri, const device uchar* val) {
+float3 bakedao_at(uint prim, float3 bary, bool front, const device uint2* tri, const device uchar* val) {
     // baked on both sides (aoc.z 2): two entries a triangle, and the pixel takes the side it shows
     const uint how = uint(aoc.z);
     const uint entry = (how & 2u) != 0 ? 2u * prim + (front == ((how & 4u) != 0) ? 0u : 1u) : prim;
@@ -578,7 +578,14 @@ float2 bakedao_at(uint prim, float3 bary, bool front, const device uint2* tri, c
     if ((t.y & 256u) != 0) lamp = bakedao_grid(val, t.x + (n + 1) * (n + 2) / 2, n, r, c, a, b) / 255.0;
     // where lamps light: some of the darkening given back, and as much brighter again as asked
     const float lit = lamp > 0 ? pow(saturate(lamp), max(aol.z, 0.05)) : 0.0;
-    return float2(mix(f, 1.0, saturate(aol.x * lit)) * (1 + aol.y * lit), lit);
+    // and their shadows (after the lamps' light where both are kept): that share of the colour off
+    float shade = 0;
+    if ((t.y & 512u) != 0) {
+        const uint values = (n + 1) * (n + 2) / 2;
+        shade = bakedao_grid(val, t.x + values * ((t.y & 256u) != 0 ? 2u : 1u), n, r, c, a, b) / 255.0;
+    }
+    const float left = 1 - min(aol.w * shade, 0.85);
+    return float3(mix(f, 1.0, saturate(aol.x * lit)) * (1 + aol.y * lit) * left, lit, left);
 }
 )";
 
@@ -1321,7 +1328,7 @@ std::string PixelHlsl(const PixelKey& k) {
     if (k.programmable) s += "    if (misc.w == 0) v1 = float4(0, 0, 0, 1);\n";
     s += "    float4 fogin = float4(fogcolor.rgb, saturate(i.fogamt));\n";
     std::string body;
-    if (k.ao) body += "float2 aoread = bakedao_at(bakedao_prim, bakedao_bary, front, bakedao_tri, bakedao_val);\n";
+    if (k.ao) body += "float3 aoread = bakedao_at(bakedao_prim, bakedao_bary, front, bakedao_tri, bakedao_val);\n";
     if (k.ao) body += "float aov = aoread.x;\n";
     if (k.ao) body += "float3 aovertex = v0.rgb;\n";  // as the vertex program gave it, for its debug view
     // first, while every pixel of a quad is still there for its derivatives
@@ -1416,6 +1423,7 @@ std::string PixelHlsl(const PixelKey& k) {
     if (k.ao) body += "if (aoc.w == 1) outc = float4(aov, aov, aov, 1);\n";  // ao::g_view 1: the occlusion alone
     if (k.ao) body += "if (aoc.w == 2) outc = float4(aovertex, 1);\n";    // 2: the vertex colour alone
     if (k.ao) body += "if (aoc.w == 13) outc = float4(aoread.y, aoread.y, aoread.y, 1);\n";  // 13: the lamps' light alone
+    if (k.ao) body += "if (aoc.w == 14) outc = float4(aoread.z, aoread.z, aoread.z, 1);\n";  // 14: what their shadows leave
     if (k.ao && k.programmable) {
         for (int i = 0; i < 4; i++) body += F("if (aoc.w == %d) outc.rgb = aotex%d;\n", 3 + i, i);  // 3 to 6: a texture stage alone
         body += "if (aoc.w == 7) outc.rgb = i.d0.aaa;\n";  // 7: the vertex alpha, which can blend the layers

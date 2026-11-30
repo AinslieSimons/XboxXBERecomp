@@ -34,8 +34,11 @@ inline std::atomic<float> g_strength{0.0f};  // 0 off, 1 the occlusion as baked
 // (0 none, 1 all of it where the light is full), how much it brightens there (1 twice as bright at full light), and the
 // power the light is raised to first (above 1 tightens the pools, below 1 spreads them)
 inline std::atomic<float> g_lamp_keep{0.0f}, g_lamp_boost{0.0f}, g_lamp_focus{1.0f};
+// and how much their shadows take: the baked share of a place's light that what stands before its lamps blocks, times
+// this (0 none, 1 that share; never more than 0.85 of the colour)
+inline std::atomic<float> g_lamp_shadow{0.0f};
 // a debug view of the eligible draws, in place of their colour: 0 none, 1 the occlusion alone, 2 their vertex colour
-// alone (a title's baked light), 13 the lamps' light alone. XBE_AO_DEBUG sets the start
+// alone (a title's baked light), 13 the lamps' light alone, 14 what their shadows leave. XBE_AO_DEBUG sets the start
 inline std::atomic<uint32_t> g_view{0};
 // g_view 8 leaves out blended 3D draws: all of them, or with any set only those of these vertex programs (microcode hashes)
 inline std::atomic<uint64_t> g_hide[8]{};

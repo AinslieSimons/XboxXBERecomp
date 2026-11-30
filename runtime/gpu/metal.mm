@@ -3256,7 +3256,7 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
             const uint32_t how = (a.strip ? 1u : 0u) | (ao::g_draw & ao::kBothSides ? 2u : 0u) | (front_is_cross ? 4u : 0u);
             c.aoc[0] = float((ao::g_draw & ao::kEntry) - 1), c.aoc[1] = std::min(ao_strength, 1.0f), c.aoc[2] = float(how), c.aoc[3] = float(ao_view);
             c.aol[0] = ao::g_lamp_keep.load(std::memory_order_relaxed), c.aol[1] = ao::g_lamp_boost.load(std::memory_order_relaxed);
-            c.aol[2] = ao::g_lamp_focus.load(std::memory_order_relaxed), c.aol[3] = 0;
+            c.aol[2] = ao::g_lamp_focus.load(std::memory_order_relaxed), c.aol[3] = ao::g_lamp_shadow.load(std::memory_order_relaxed);
         }
         if (traced) {
             // the filter's place in the scene from console pixels, here from the target's own (as the scissor below scales)

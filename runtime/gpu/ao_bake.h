@@ -37,6 +37,12 @@ constexpr float kBuriedWithin = 2.0f;
 // a lamp is a ball of this radius for its shadows, each sample asking it this many ways
 constexpr float kLampSize = 0.6f;
 constexpr uint32_t kLampRays = 16;
+// the share of a place's light that what stands before its lamps takes: each lamp's own part, blocked, over that of all of
+// them and kShadowBase (the light of the sky and the walls round about, in the units of a lamp's: 1 close under one). By
+// the game's own reaches, not the bake's longer ones, which would count lamps blocks away behind whole buildings
+constexpr float kShadowBase = 0.35f;
+// Mesh::lit's bits: a grid's values followed by the lamps' light, and then by the share their shadows take
+constexpr uint8_t kLitLamps = 1, kLitShadow = 2;
 constexpr float kFitting = 0.5f, kLampGap = 0.4f, kLampGain = 1.6f;
 // a file's first eight bytes: the renderer's own bakes as it goes, and a scene baked whole beforehand
 constexpr char kMagicLive[8] = {'X', 'B', 'E', 'A', 'O', 'B', 'K', '1'};
@@ -47,8 +53,9 @@ struct Mesh {
     // each triangle's n, and a value a point, empty until baked. A mesh drawn from both sides (facing 0) has two of each
     // for a triangle: all of the side cross(b - a, c - a) points to, then all of the other
     std::vector<uint8_t> grid, values;
-    // empty, or one a grid: 1 where the grid's values are followed by as many again, the light the lamps give each point
-    // (0 to 255, shadowed), kept only for grids a lamp reaches
+    // empty, or one a grid of kLit bits: the grid's values are followed by as many again for each bit set, in this order:
+    // the light the lamps give each point (0 to 255, shadowed), kept for grids a lamp reaches; and the share of the
+    // light their shadows take there, kept for grids one falls on
     std::vector<uint8_t> lit;
     float eye[3] = {};        // the viewer when first drawn
     int32_t facing = 0;       // +1 outward along cross(b - a, c - a), -1 against it, 0 not known: drawn from both sides
@@ -63,7 +70,10 @@ using Meshes = std::unordered_map<uint64_t, Mesh>;  // by the hash of the world 
 inline size_t ValuesOf(uint32_t n) { return size_t(n + 1) * (n + 2) / 2; }
 inline size_t TrianglesOf(const Mesh& m) { return m.xyz.size() / 9; }
 // the values grid g of a mesh takes
-inline size_t BlockOf(const Mesh& m, size_t g) { return ValuesOf(m.grid[g]) * (g < m.lit.size() && m.lit[g] ? 2 : 1); }
+inline size_t BlockOf(const Mesh& m, size_t g) {
+    const uint8_t lit = g < m.lit.size() ? m.lit[g] : 0;
+    return ValuesOf(m.grid[g]) * (1 + ((lit & kLitLamps) != 0) + ((lit & kLitShadow) != 0));
+}
 inline bool TwoSided(const Mesh& m) { return !m.grid.empty() && m.grid.size() == 2 * TrianglesOf(m); }
 void Bounds(Mesh& m);
 // whether a one sided triangle's outside is against cross(b - a, c - a)
@@ -90,11 +100,11 @@ struct Settings {
 // a lamp. Its light at d metres is (1 - d / reach)^2 x sqrt(facing) x kLampGain, no more than 1: pools rather than the
 // game's own falloff (0x409E0: whole to reach - fade), which with the reach stretched lit everything alike. fade is unused
 struct Lamp {
-    float place[3], reach, fade;
+    float place[3], reach, fade, own;  // own: the game's reach, for the shadows
 };
 
 struct Stats {
-    size_t lit = 0;  // grids the lamps reach
+    size_t lit = 0, shadowed = 0;  // grids the lamps reach, grids their shadows fall on
     size_t meshes = 0, props = 0, triangles = 0, against_winding = 0, points = 0, buried = 0, values = 0;
 };
 

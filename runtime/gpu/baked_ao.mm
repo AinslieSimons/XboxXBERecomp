@@ -121,14 +121,15 @@ bool Upload(Store& s, Mesh& m) {
     if (!n || m.values.empty() || s.tri_at + n > kTriCapacity || s.val_at + m.values.size() > kValCapacity) return false;
     uint32_t* t = static_cast<uint32_t*>(s.tri.contents) + s.tri_at * 2;
     uint32_t off = uint32_t(s.val_at);
-    // an entry's second word: the grid's steps, and 0x100 where the lamps' light follows its values
+    // an entry's second word: the grid's steps, 0x100 where the lamps' light follows its values and 0x200 where their
+    // shadows' share does (after the light, where both)
     const bool two = core::TwoSided(m);
     const size_t tris = core::TrianglesOf(m);
     for (size_t i = 0; i < n; i++) {
         // two sides: a triangle's two entries beside each other (the grids are all of one side, then all of the other)
         const size_t e = two ? 2 * (i % tris) + i / tris : i;
         t[e * 2] = off;
-        t[e * 2 + 1] = m.grid[i] | (i < m.lit.size() && m.lit[i] ? 0x100u : 0u);
+        t[e * 2 + 1] = m.grid[i] | (i < m.lit.size() ? uint32_t(m.lit[i]) << 8 : 0u);
         off += uint32_t(core::BlockOf(m, i));
     }
     std::memcpy(static_cast<uint8_t*>(s.val.contents) + s.val_at, m.values.data(), m.values.size());

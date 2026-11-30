@@ -20,8 +20,8 @@ const char* kBakeSource = R"(
 using namespace metal;
 using namespace raytracing;
 struct Point { uint tri; float a, b; };
-struct Params { uint rays; float radius, eps, layer, layer_cos, inset; uint lamps; float fitting, gap, gain, buried_within, size; uint lamp_rays; };
-struct Lamp { packed_float3 p; float reach, fade; };
+struct Params { uint rays; float radius, eps, layer, layer_cos, inset; uint lamps; float fitting, gap, gain, buried_within, size; uint lamp_rays; float shadow_base; };
+struct Lamp { packed_float3 p; float reach, fade, own; };
 // weights moved to at least d metres from each edge (a small triangle's: at most 0.3 of the way across). A point on the
 // edge of an inside corner lies in the neighbouring surface's plane, and its rays pass that surface by: it came out open,
 // and the grid spread that light along the corner
@@ -41,7 +41,7 @@ kernel void bake(uint id [[thread_position_in_grid]], const device Point* pts [[
     float3 A = v[x.tri * 3], B = v[x.tri * 3 + 1], C = v[x.tri * 3 + 2];
     float3 n = cross(B - A, C - A);
     float l = length(n);
-    if (l < 1e-9) { out[id * 2] = 1; out[id * 2 + 1] = 0; return; }
+    if (l < 1e-9) { out[id * 3] = 1; out[id * 3 + 1] = 0; out[id * 3 + 2] = 0; return; }
     n /= l;
     const float3 at_w = inset_weights(A, B, C, float3(1.0 - x.a - x.b, x.a, x.b), p.inset);
     float3 o = A * at_w.x + B * at_w.y + C * at_w.z;
@@ -87,16 +87,19 @@ kernel void bake(uint id [[thread_position_in_grid]], const device Point* pts [[
         // what stands in the way casts a soft edge (as one point, a lamp threw razor edged shapes across walls from its
         // own bracket, which the samples then drew as steps). The same points of the ball for every sample: no grain
         float light = 0;
+        // and their shadows: of the lamps by their own reaches, what they would give here and how much of it is blocked
+        float due = 0, lost = 0;
         for (uint i = 0; i < p.lamps; i++) {
             const float3 to = float3(lamps[i].p) - (o + m * p.eps);
             const float d = length(to);
             if (d >= lamps[i].reach) continue;
-            if (d < p.fitting) { light = 1; break; }
+            if (d < p.fitting) { light = 1; lost = 0; break; }
             const float3 dir = to / d;
             const float facing = dot(m, dir);
             if (facing <= 0) continue;
             const float left = saturate(1 - d / lamps[i].reach), gives = min(left * left * sqrt(facing) * p.gain, 1.0);
-            if (gives <= light) continue;
+            const float near = saturate(1 - d / lamps[i].own), part = min(near * near * sqrt(facing) * p.gain, 1.0);
+            if (gives <= light && part < 0.02) continue;
             float seen = 0;
             for (uint s2 = 0; s2 < p.lamp_rays; s2++) {
                 // points spread evenly through the ball (a Fibonacci spiral, their distance from its middle as its volume)
@@ -121,15 +124,17 @@ kernel void bake(uint id [[thread_position_in_grid]], const device Point* pts [[
                 if (q.get_committed_intersection_type() == intersection_type::none) seen += 1;
             }
             light = max(light, gives * seen / float(p.lamp_rays));
+            if (part >= 0.02) due += part, lost += part * (1 - seen / float(p.lamp_rays));
         }
-        out[id * 2 + 1] = light;
+        out[id * 3 + 1] = light;
+        out[id * 3 + 2] = lost / (p.shadow_base + due);
         // a quarter of the rays or more met a surface from behind, close by: the point is in or half in something solid (a post through a rail), where no
         // pixel shows it. Marked (below 0) to take its value from the points beside it
         if (behind > 0.25 * float(p.rays)) {
-            out[id * 2] = -1 - open;
+            out[id * 3] = -1 - open;
             return;
         }
-        out[id * 2] = open;
+        out[id * 3] = open;
     }
 }
 )";
@@ -368,7 +373,7 @@ bool Baker::Bake(const std::vector<std::pair<Mesh*, uint32_t>>& batch, const Set
     }
     if (pts.empty()) return true;
     id<MTLBuffer> pb = [dev_ newBufferWithBytes:pts.data() length:pts.size() * sizeof(Point) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> ob = [dev_ newBufferWithLength:pts.size() * 8 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> ob = [dev_ newBufferWithLength:pts.size() * 12 options:MTLResourceStorageModeShared];
     if (!pb || !ob) return false;
     const struct {
         uint32_t rays;
@@ -376,7 +381,9 @@ bool Baker::Bake(const std::vector<std::pair<Mesh*, uint32_t>>& batch, const Set
         uint32_t lamps;
         float fitting, gap, gain, buried_within, size;
         uint32_t lamp_rays;
-    } params{how.rays, kRadius, kEps, kLayer, kLayerCos, kInset, lamp_count_, kFitting, kLampGap, kLampGain, kBuriedWithin, kLampSize, kLampRays};
+        float shadow_base;
+    } params{how.rays, kRadius, kEps, kLayer, kLayerCos, kInset, lamp_count_, kFitting, kLampGap, kLampGain, kBuriedWithin, kLampSize, kLampRays,
+             kShadowBase};
     const size_t per = size_t(std::max<uint64_t>(1, kRaysPerBuffer / how.rays));
     for (size_t at = 0; at < pts.size(); at += per) {
         const size_t n = std::min(per, pts.size() - at);
@@ -386,7 +393,7 @@ bool Baker::Bake(const std::vector<std::pair<Mesh*, uint32_t>>& batch, const Set
             [e setComputePipelineState:pso_];
             [e setBuffer:pb offset:at * sizeof(Point) atIndex:0];
             [e setBuffer:verts_ offset:0 atIndex:1];
-            [e setBuffer:ob offset:at * 8 atIndex:2];
+            [e setBuffer:ob offset:at * 12 atIndex:2];
             [e setBytes:&params length:sizeof params atIndex:3];
             [e setAccelerationStructure:scene_ atBufferIndex:4];
             [e setBuffer:sides_ offset:0 atIndex:5];
@@ -404,7 +411,7 @@ bool Baker::Bake(const std::vector<std::pair<Mesh*, uint32_t>>& batch, const Set
     const float* v = static_cast<const float*>(ob.contents);
     size_t at = 0;
     std::vector<std::pair<size_t, float>> filled;
-    std::vector<float> open, lamp;
+    std::vector<float> open, lamp, shade;
     Settings lamp_fit = how;  // held twice as close: the boost the game may give it magnifies a coarse grid's error
     lamp_fit.keep_rms /= 2, lamp_fit.keep_max /= 2;
     for (auto& [m, first] : batch) {
@@ -414,12 +421,14 @@ bool Baker::Bake(const std::vector<std::pair<Mesh*, uint32_t>>& batch, const Set
         for (size_t g = 0; g < m->grid.size(); g++) {
             const int k = m->grid[g];
             const size_t count = ValuesOf(uint32_t(k));
-            open.resize(count), lamp.resize(count);
-            bool reached = false;
+            open.resize(count), lamp.resize(count), shade.resize(count);
+            bool reached = false, shadowed = false;
             for (size_t i = 0; i < count; i++) {
-                open[i] = v[(at + i) * 2];
-                lamp[i] = v[(at + i) * 2 + 1];
+                open[i] = v[(at + i) * 3];
+                lamp[i] = v[(at + i) * 3 + 1];
+                shade[i] = v[(at + i) * 3 + 2];
                 reached = reached || lamp[i] * 255.0f >= 2.0f;
+                shadowed = shadowed || shade[i] * 255.0f >= 6.0f;
             }
             at += count;
             stats.buried += FillBuried(open.data(), k, filled);
@@ -430,7 +439,8 @@ bool Baker::Bake(const std::vector<std::pair<Mesh*, uint32_t>>& batch, const Set
             if (how.keep_rms > 0)
                 for (uint32_t n : kSteps) {  // fewest first
                     if (int(n) >= k) break;
-                    if (k % int(n) == 0 && Fits(open.data(), k, k / int(n), how) && (!reached || Fits(lamp.data(), k, k / int(n), lamp_fit))) {
+                    if (k % int(n) == 0 && Fits(open.data(), k, k / int(n), how) && (!reached || Fits(lamp.data(), k, k / int(n), lamp_fit)) &&
+                        (!shadowed || Fits(shade.data(), k, k / int(n), how))) {
                         step = k / int(n);
                         break;
                     }
@@ -443,7 +453,8 @@ bool Baker::Bake(const std::vector<std::pair<Mesh*, uint32_t>>& batch, const Set
                         m->values.push_back(uint8_t(std::lround(std::clamp(t[Index(k, r * step, c * step)], 0.0f, 1.0f) * 255.0f)));
             };
             keep(open);
-            if (reached) keep(lamp), m->lit[g] = 1, any = true, stats.lit++;
+            if (reached) keep(lamp), m->lit[g] |= kLitLamps, any = true, stats.lit++;
+            if (shadowed) keep(shade), m->lit[g] |= kLitShadow, any = true, stats.shadowed++;
         }
         if (!any) m->lit.clear();
         stats.values += m->values.size();
