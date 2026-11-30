@@ -640,6 +640,8 @@ private:
     void FullScreen(const PassFn& f, const float* cb, uint32_t cb_floats, id<MTLTexture> const* tex, uint32_t n_tex, bool over,
                     id<MTLDepthStencilState> depth, uint32_t stencil_ref = 0);
     void Blit(id<MTLTexture> src, const float uvrect[4], const BlitOptions& o);
+    void LensBlur(const State& s, const DrawAdjust& a);  // DrawAdjust::lens
+    id<MTLTexture> lens_half_ = nil, lens_gather_ = nil;  // half the target's size: colour and signed blur size, and the blur
     bool DepthCopy(const State& s);
     void ClearWhole(Target& t, uint32_t flags, const float colour[4], float z, uint32_t stencil);
     void EncodeClear(Target& t, uint32_t flags, const float colour[4], float z, uint32_t stencil);
@@ -891,6 +893,7 @@ bool MetalBackend::Init(uint32_t width, uint32_t height) {
             sd.mipFilter = i == 0 ? MTLSamplerMipFilterLinear : MTLSamplerMipFilterNearest;
             pass_samplers_[i] = [dev_ newSamplerStateWithDescriptor:sd];
         }
+        g_lens_blur_ready = true;
         MTLDepthStencilDescriptor* dd = [MTLDepthStencilDescriptor new];
         no_depth_ = [dev_ newDepthStencilStateWithDescriptor:dd];
         dd.depthWriteEnabled = YES;
@@ -1275,6 +1278,7 @@ void MetalBackend::RefreshMs(Target& t) {
         SetPassTarget(t.ms, nil, t.w, t.h);
         float uv[4] = {0, 0, 1, 1};
         Blit(t.res, uv, {.alpha = true});
+        EndEncoder();  // it resolves into nothing: a draw to the twin without depth would else stay in it, never resolved
         return;
     }
     PassFn f = PassFunctions(kDepthHlsl, "vs", "psmain");
@@ -1855,6 +1859,186 @@ void MetalBackend::Blit(id<MTLTexture> src, const float uvrect[4], const BlitOpt
     if (final) c[5] = float((st.fxaa ? 1 : 0) | (st.scale_filter == 1 ? 2 : 0)), c[6] = float(std::min<uint32_t>(st.sharpen, 100)) / 100.0f;
     id<MTLTexture> tex[2] = {src, lut_};
     FullScreen(f, c, 8, tex, 2, o.over, no_depth_);
+}
+
+// DrawAdjust::lens: a lens's blur in three passes over a W-buffered picture (its depth linear in distance).
+// A blur size (circle of confusion) is each pixel's radius in half size pixels, negative in front of the sharp range:
+// nothing inside it, growing as 2 (1 - far / z) behind (the widest from twice far on) and near / z - 1 in front.
+// Edges are kept only between what is sharp and what is blurred (edge()): blurred things run into one another.
+static const char* kLensHlsl = R"(
+cbuffer B : register(b1) { float4 focus; float4 sizes; float4 opts; };
+Texture2D<float> depth : register(t0);
+Texture2D img : register(t1);
+Texture2D half_img : register(t2);
+SamplerState ls : register(s0);
+SamplerState ps : register(s1);
+struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+O vs(uint id : SV_VertexID) {
+    O o;
+    o.uv = float2((id << 1) & 2, id & 2);
+    o.p = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return o;
+}
+float coc(float z) {
+    float zz = max(z, 0.000001);
+    if (z > focus.y) return focus.z * saturate(2 * (1 - focus.y / zz));
+    if (z < focus.x) return -focus.z * saturate(focus.x / zz - 1);
+    return 0;
+}
+float edge(float c) { return clamp(c, -1.5, 1.5); }
+// half size: of the four pixels, the nearest one's blur size, and the colour of those like it, so that a sharp edge's
+// colour does not get into a pixel that counts as blurred background
+float4 pshalf(O i) : SV_Target {
+    float2 q0 = i.uv + sizes.xy * float2(-0.5, -0.5);
+    float2 q1 = i.uv + sizes.xy * float2(0.5, -0.5);
+    float2 q2 = i.uv + sizes.xy * float2(-0.5, 0.5);
+    float2 q3 = i.uv + sizes.xy * float2(0.5, 0.5);
+    float z0 = depth.SampleLevel(ps, q0, 0);
+    float z1 = depth.SampleLevel(ps, q1, 0);
+    float z2 = depth.SampleLevel(ps, q2, 0);
+    float z3 = depth.SampleLevel(ps, q3, 0);
+    float c = coc(min(min(z0, z1), min(z2, z3)));
+    float w0 = 1 / (0.1 + abs(edge(coc(z0)) - edge(c)));
+    float w1 = 1 / (0.1 + abs(edge(coc(z1)) - edge(c)));
+    float w2 = 1 / (0.1 + abs(edge(coc(z2)) - edge(c)));
+    float w3 = 1 / (0.1 + abs(edge(coc(z3)) - edge(c)));
+    float3 sum = img.SampleLevel(ps, q0, 0).rgb * w0 + img.SampleLevel(ps, q1, 0).rgb * w1 +
+                 img.SampleLevel(ps, q2, 0).rgb * w2 + img.SampleLevel(ps, q3, 0).rgb * w3;
+    return float4(sum / (w0 + w1 + w2 + w3), c);
+}
+// a disc of taps, evenly spread (golden angle). Behind the sharp range a tap counts as far as both its own blur and this
+// pixel's reach: a sharp thing never spreads into the background. In front, a tap spreads over its own disc, sharp
+// things under it or not: its share is the tap's part of that disc's area
+float4 psgather(O i) : SV_Target {
+    float4 mid = half_img.SampleLevel(ps, i.uv, 0);
+    float radius = focus.z;
+    int n = (int)opts.x;
+    float own = abs(mid.a);
+    // nothing can be blurred in front (opts.z 0: the sharp range begins at the camera): a sharp pixel is done, and a
+    // blurred one needs no disc wider than its own blur, with as many fewer taps as the disc is smaller
+    if (opts.z == 0) {
+        if (own < 0.5) return float4(mid.rgb, 0);
+        float tight = min(radius, own + 0.5);
+        n = max(12, (int)ceil(n * tight * tight / (radius * radius)));
+        radius = tight;
+    }
+    float3 base = mid.rgb;
+    float base_w = 1;
+    float3 front = 0;
+    float cover = 0;
+    if (mid.a < 0) {
+        float s = 1 / max(own * own, 1.0);
+        float mine = min(s * radius * radius / n, 1.0);
+        front = mid.rgb * mine;
+        cover = mine;
+    }
+    for (int k = 0; k < n; k++) {
+        float r = radius * sqrt((k + 0.5) / n);
+        float t = k * 2.39996323;
+        float4 v = half_img.SampleLevel(ls, i.uv + float2(cos(t), sin(t)) * r * sizes.zw, 0);
+        float reach = mid.a < 0 ? own : min(max(v.a, 0.0), max(mid.a, 0.0));
+        float w = saturate(reach - r + 0.5);
+        base += v.rgb * w;
+        base_w += w;
+        if (v.a < -0.5) {
+            float f = -v.a;
+            float share = saturate(f - r + 0.5) * radius * radius / (n * max(f * f, 1.0));
+            front += v.rgb * share;
+            cover += share;
+        }
+    }
+    float3 c = base / base_w;
+    float a = saturate(cover);
+    if (cover > 0) c = lerp(c, front / cover, a);
+    return float4(c, a);
+}
+// full size, over the sharp picture (ONE, INVSRCALPHA): the blur by this pixel's own blur size, or by what spreads over
+// it from in front. The four half size pixels around it weighted toward those of a like blur size, so that the blurred
+// background does not take colour from across a sharp edge
+float4 psmix(O i) : SV_Target {
+    float c = coc(depth.SampleLevel(ps, i.uv, 0));
+    if (opts.y > 0) {
+        float k = saturate(abs(c) / max(focus.z, 0.001));
+        float3 d = c > 0 ? float3(k, 0, 0) : c < 0 ? float3(0, 0, k) : float3(0, 0.6, 0);
+        return float4(d, 1);
+    }
+    float2 at = i.uv / sizes.zw - 0.5;
+    float2 f = frac(at);
+    float2 first = (floor(at) + 0.5) * sizes.zw;
+    float3 sum = 0;
+    float total = 0;
+    float spread = 0;
+    for (int y = 0; y < 2; y++)
+        for (int x = 0; x < 2; x++) {
+            float2 uv = first + float2(x, y) * sizes.zw;
+            float bil = (x == 0 ? 1 - f.x : f.x) * (y == 0 ? 1 - f.y : f.y);
+            float4 g = img.SampleLevel(ps, uv, 0);
+            float other = half_img.SampleLevel(ps, uv, 0).a;
+            float w = (bil + 0.001) / (0.25 + abs(edge(other) - edge(c)));
+            sum += g.rgb * w;
+            total += w;
+            spread += g.a * bil;
+        }
+    float a = max(saturate(abs(c) - 0.5), saturate(spread * 1.5));
+    return float4(sum / total * a, a);
+}
+)";
+
+void MetalBackend::LensBlur(const State& s, const DrawAdjust& a) {
+    TextureDesc d;
+    if (!s.rt.header || !s.textures[0] || !Describe(s.textures[0], d)) return;
+    auto di = targets_.find(SizedTargetKey(d.data, true, d.width, d.height));
+    Target* rt = EnsureTarget(s.rt, false);
+    if (!rt || di == targets_.end() || !di->second.depth) {
+        LOG_FIRST(4, "metal: lens blur: no depth buffer for the draw (texture %08X)", d.data);
+        return;
+    }
+    Target& ds = di->second;
+    const PassFn half = PassFunctions(kLensHlsl, "vs", "pshalf"), gather = PassFunctions(kLensHlsl, "vs", "psgather"),
+                 mix = PassFunctions(kLensHlsl, "vs", "psmix");
+    if (!half.fs || !gather.fs || !mix.fs) {
+        LOGE("metal: lens blur: its shaders failed, the title's own blur from now on");
+        g_lens_blur_ready = false;
+        return;
+    }
+    FlushClears();
+    const uint32_t w = std::max(1u, rt->w / 2), h = std::max(1u, rt->h / 2);
+    if (!lens_half_ || lens_half_.width != w || lens_half_.height != h) {
+        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:w height:h mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        lens_half_ = [dev_ newTextureWithDescriptor:td];
+        lens_gather_ = [dev_ newTextureWithDescriptor:td];
+        if (!lens_half_ || !lens_gather_) {
+            lens_half_ = lens_gather_ = nil;
+            return;
+        }
+        LOGR("metal: lens blur: %ux%u over %ux%u", w, h, rt->w, rt->h);
+    }
+    const float radius = std::clamp(a.lens_radius * float(h), 1.0f, 48.0f);  // in half size pixels
+    const float taps = std::clamp(std::floor(radius * radius * 0.75f), 24.0f, 64.0f);
+    const float c[12] = {a.lens_near, a.lens_far, radius, 0,
+                         1.0f / float(ds.w), 1.0f / float(ds.h), 1.0f / float(w), 1.0f / float(h),
+                         // a near end this close (1.2 m of PGR2's 3000) leaves nothing in front of it to blur
+                         taps, float(a.lens_debug), a.lens_near > 0.0004f ? 1.0f : 0.0f, 0};
+    SetPassTarget(lens_half_, nil, w, h);
+    id<MTLTexture> t0[3] = {ds.res, rt->res, rt->res};
+    FullScreen(half, c, 12, t0, 3, false, no_depth_);
+    SetPassTarget(lens_gather_, nil, w, h);
+    id<MTLTexture> t1[3] = {ds.res, rt->res, lens_half_};
+    FullScreen(gather, c, 12, t1, 3, false, no_depth_);
+    // onto the multisampled twin where it holds the picture, resolved as the pass ends (draws that follow without a
+    // depth buffer stay in this pass), else onto the resolved picture, which the twin takes before its next draw
+    const bool twin = rt->ms && !rt->ms_stale;
+    if (twin) {
+        EndEncoder();
+        OpenPass(rt->ms, nil, rt->res, nil);
+    }
+    SetPassTarget(twin ? rt->ms : rt->res, nil, rt->w, rt->h);
+    id<MTLTexture> t2[3] = {ds.res, lens_gather_, lens_half_};
+    FullScreen(mix, c, 12, t2, 3, true, no_depth_);
+    if (!twin && rt->ms) rt->ms_stale = true;
+    rt->drawn = true;
 }
 
 // a depth buffer drawn as colour into another depth buffer's memory: copied as depth
@@ -2951,6 +3135,10 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         if (g_draw_filter && !g_draw_filtered) g_draw_filter(s, adjust);
         if (adjust.skip) return;
         if (!g_draw_filtered) perf::CountDraw(prim, count);
+        if (adjust.lens) {
+            LensBlur(s, adjust);
+            return;
+        }
         if (adjust.trace_scene) {
             const auto t0 = std::chrono::steady_clock::now();
             AddToScene(s, prim, start, count, indices, adjust);

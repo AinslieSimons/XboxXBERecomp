@@ -111,6 +111,8 @@ inline std::atomic<uint64_t> g_perf_sync_late{0}, g_perf_sync_block{0};  // read
 inline std::atomic<bool> g_reports_wait{false};
 // a pair of targets drawn smaller than the render scale (by their data addresses, colour and depth; 0 none), and by how much
 inline std::atomic<uint32_t> g_small_target[2] = {0, 0};
+// set by a backend that draws DrawAdjust::lens (Metal), cleared if its shaders fail: a title leaves its own blur alone then
+inline std::atomic<bool> g_lens_blur_ready{false};
 inline std::atomic<float> g_small_target_factor{1.0f};
 // targets whose data lies in [lo, hi) are made at this many pixels per guest pixel whatever the render scale, without MSAA (a
 // title's own small passes: PGR2's street light shadow maps); 0 none

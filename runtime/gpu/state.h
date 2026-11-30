@@ -353,6 +353,13 @@ struct DrawAdjust {
     // spot (x the cosine of its full core, y of its edge). In the space of input register lights_place (a place) with
     // lights_normal the normal there (normalised in the shader)
     uint8_t lights = 0, lights_reg = 0, lights_place = 0, lights_normal = 1;
+    // lens: this draw (a title's depth of field blend, its stage 0 texture the depth buffer) is not made: a backend that
+    // has it (gpu::g_lens_blur_ready) blurs the colour target as a lens would instead. Depths as the depth buffer holds
+    // them, 0 to 1: sharp from lens_near to lens_far. lens_radius: the widest blur's radius, a share of the target's
+    // height. lens_debug 1: each pixel's blur size shown in place of the picture
+    bool lens = false;
+    float lens_near = 0, lens_far = 1, lens_radius = 0;
+    uint32_t lens_debug = 0;
     uint32_t LightsKey() const {
         return lights ? uint32_t(std::min<uint8_t>(lights, 4)) | uint32_t(lights_reg) << 8 | uint32_t(lights_place & 15) << 16 |
                             uint32_t(lights_normal & 15) << 20
