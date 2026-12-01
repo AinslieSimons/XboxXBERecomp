@@ -308,6 +308,10 @@ struct GameInfo {
     // DSP image would have balanced drown it out): the level of PCM streams and of every other voice; none is full level
     float (*pcm_stream_level)() = nullptr;
     float (*other_voice_level)() = nullptr;
+    // the level of every voice that sends to a mix bin, by bin (1 leaves it as it is), read on the audio thread at each
+    // mix: its speaker levels, its effect sends and its reverb send alike. A voice with several such bins takes the first
+    // one's other than 1. Project Gotham Racing's player engine: its car's effect bin
+    float (*sender_level)(uint32_t bin) = nullptr;
     // the title's 3D sound positions have +x to the left (DirectSound's is to the right): Project Gotham Racing's head relative
     // ones do, so a car passing on the right was heard on the left
     bool sound_x_left = false;

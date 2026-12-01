@@ -552,12 +552,25 @@ Voice* Find(uint32_t obj);
 
 // a voice's sends to the bins FX-in voices play, by mix bin slot: the gain into that bin's sum (its level, the voice's
 // volume and headroom, the bin's headroom) and the voice channel the slot carries, as Levels lays the slots out
+// the title's level for a voice by the mix bins it sends to (app sender_level), 1 for none
+float SenderLevel(const Voice& v) {
+    if (!app::kGame.sender_level) return 1.0f;
+    for (uint32_t s = 0; s < v.nbins; s++) {
+        const uint32_t b = v.bin[s];
+        if (b >= 32 || v.bin_mb[b] <= -10000) continue;
+        const float l = app::kGame.sender_level(b);
+        if (l != 1.0f) return std::max(l, 0.0f);
+    }
+    return 1.0f;
+}
+
 uint32_t FxSends(const Voice& v, float gain[8], uint8_t chan[8]) {
     if (!g_fx_taken || !v.nbins || v.fxin >= 0) return 0;
     const uint32_t channels = std::min<uint32_t>(std::max<uint32_t>(v.channels, 1), kMixChannels);
     const uint32_t n = std::min<uint32_t>(v.nbins, 8), voices = (channels - 1) / 2 + 1;
     const uint32_t per = std::max<uint32_t>(n / voices, 2);
     uint32_t any = 0;
+    const float level = SenderLevel(v);
     for (uint32_t s = 0; s < n; s++) {
         gain[s] = 0;
         chan[s] = 0;
@@ -566,7 +579,7 @@ uint32_t FxSends(const Voice& v, float gain[8], uint8_t chan[8]) {
         const uint32_t c = channels == 1 ? 0 : (s / per) * 2 + (s % per) % 2;
         if (c >= channels) continue;
         chan[s] = uint8_t(c);
-        gain[s] = Db(v.bin_mb[b]) * v.volume * v.headroom * BinGain(b);
+        gain[s] = Db(v.bin_mb[b]) * v.volume * v.headroom * BinGain(b) * level;
         any++;
     }
     return any;
@@ -619,7 +632,7 @@ void Levels(Voice& v, float g[kMixChannels][2], float* reverb = nullptr) {
     const bool sends_stereo = !speakers && channels == 2;
     const float send_level = !speakers && app::kGame.send_level ? std::clamp(app::kGame.send_level(), 0.0f, 1.0f) : 1.0f;
     float (*const level_of)() = v.stream && v.tag == 1 ? app::kGame.pcm_stream_level : app::kGame.other_voice_level;
-    const float stream_level = level_of ? level_of() : 1.0f;
+    const float stream_level = (level_of ? level_of() : 1.0f) * SenderLevel(v);
     for (uint32_t c = 0; c < kMixChannels; c++) {
         g[c][0] = g[c][1] = 0;
         if (c >= channels) continue;
