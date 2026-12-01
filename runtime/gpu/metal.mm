@@ -641,6 +641,10 @@ private:
                     id<MTLDepthStencilState> depth, uint32_t stencil_ref = 0);
     void Blit(id<MTLTexture> src, const float uvrect[4], const BlitOptions& o);
     void LensBlur(const State& s, const DrawAdjust& a);  // DrawAdjust::lens
+    void MotionView(Target& rt, Target& ds, const DrawAdjust& a);  // DrawAdjust::motion_debug
+    id<MTLTexture> motion_now_ = nil, motion_past_ = nil;  // this frame's and the last's picture before any blur
+    uint64_t motion_past_frame_ = ~0ull;
+    PassFn motion_fn_{};
     id<MTLTexture> lens_half_ = nil, lens_gather_ = nil;  // half the target's size: colour and signed blur size, and the blur
     bool DepthCopy(const State& s);
     void ClearWhole(Target& t, uint32_t flags, const float colour[4], float z, uint32_t stencil);
@@ -1984,6 +1988,128 @@ float4 psmix(O i) : SV_Target {
 }
 )";
 
+// DrawAdjust::motion_debug: the motion of each pixel, shown
+static const char* kMotionMsl = R"(
+#include <metal_stdlib>
+using namespace metal;
+struct Car { float4x4 to_car; float4x4 move; };
+struct Motion { float4 proj; float4 proj_was; float4 depth; float4 box_lo; float4 box_hi; float4x4 still; Car car[8]; float4 opts; };
+struct VOut { float4 p [[position]]; float2 uv; };
+vertex VOut motion_vs(uint id [[vertex_id]]) {
+    VOut o;
+    o.uv = float2((id << 1) & 2, id & 2);
+    o.p = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return o;
+}
+fragment float4 motion_fs(VOut i [[stage_in]], constant Motion& m [[buffer(0)]], depth2d<float> zbuf [[texture(0)]],
+                          texture2d<float> now [[texture(1)]], texture2d<float> past [[texture(2)]]) {
+    constexpr sampler point(filter::nearest, address::clamp_to_edge);
+    constexpr sampler linear(filter::linear, address::clamp_to_edge);
+    float3 c = now.sample(point, i.uv).rgb;
+    int mode = int(m.opts.x);
+    bool valid = m.opts.z > 0;
+    // the pixel's place in this frame's view
+    float vz = zbuf.sample(point, i.uv) * m.depth.x;
+    float cw = vz * m.depth.y + m.depth.z;
+    float2 ndc = float2(i.uv.x * 2 - 1, 1 - i.uv.y * 2);
+    float3 at = float3((ndc * cw - vz * m.proj.zw) / m.proj.xy, vz);
+    // the surface's way there, from the places of the pixels beside it
+    float3 across = cross(dfdx(at), dfdy(at));
+    float3 face = across / max(length(across), 1e-12);
+    int car = -1;
+    for (int k = 0; k < int(m.opts.y); k++) {
+        float3 q = (m.car[k].to_car * float4(at, 1)).xyz;
+        // low in the box and facing along the car's up axis: the road under it, which stands still
+        bool road = q.y < m.box_lo.w && abs((m.car[k].to_car * float4(face, 0)).y) > 0.85;
+        if (all(q >= m.box_lo.xyz) && all(q <= m.box_hi.xyz) && !road) {
+            car = k;
+            break;
+        }
+    }
+    float3 was = ((car >= 0 ? m.car[car].move : m.still) * float4(at, 1)).xyz;
+    float pw = was.z * m.depth.y + m.depth.z;
+    float2 pndc = (was.xy * m.proj_was.xy + was.z * m.proj_was.zw) / pw;
+    float2 puv = float2((pndc.x + 1) * 0.5, (1 - pndc.y) * 0.5);
+    bool seen = pw > 0 && all(puv >= 0) && all(puv <= 1);
+    float2 pixels = (i.uv - puv) * float2(now.get_width(), now.get_height());
+    if (mode == 2) {
+        const float3 tint[8] = {float3(1, 0, 0), float3(0, 1, 0), float3(0, 0.4, 1), float3(1, 1, 0), float3(1, 0, 1), float3(0, 1, 1), float3(1, 0.5, 0), float3(0.6, 0.3, 1)};
+        return float4(car >= 0 ? mix(c, tint[car], 0.55) : c, 1);
+    }
+    if (!valid) return float4(c * 0.25, 1);
+    if (mode == 3 || mode == 4) {
+        const float3 luma = float3(0.299, 0.587, 0.114);
+        if (!seen) return float4(0, 0, 0.5, 1);
+        float carried = abs(dot(past.sample(linear, puv).rgb - c, luma));
+        float as_it_was = abs(dot(past.sample(linear, i.uv).rgb - c, luma));
+        if (mode == 4) {  // in its place: carried over as though every car stood still
+            float3 stood = (m.still * float4(at, 1)).xyz;
+            float sw = stood.z * m.depth.y + m.depth.z;
+            float2 sndc = (stood.xy * m.proj_was.xy + stood.z * m.proj_was.zw) / sw;
+            as_it_was = abs(dot(past.sample(linear, float2((sndc.x + 1) * 0.5, (1 - sndc.y) * 0.5)).rgb - c, luma));
+        }
+        return float4(saturate(carried * 4), saturate(as_it_was * 4), car >= 0 ? 1 : 0, 1);
+    }
+    // 3% of the picture's height or more at full strength
+    float len = length(pixels);
+    float strength = saturate(len / (0.03 * now.get_height()));
+    float angle = atan2(pixels.y, pixels.x);
+    float3 hue = saturate(abs(fract(angle / 6.2831853 + float3(0, 2.0 / 3.0, 1.0 / 3.0)) * 6 - 3) - 1);
+    float3 grey = float3(dot(c, float3(0.299, 0.587, 0.114))) * 0.45;
+    return float4(mix(grey, hue, strength), 1);
+}
+)";
+
+void MetalBackend::MotionView(Target& rt, Target& ds, const DrawAdjust& a) {
+    const MotionSet& set = *a.motion;
+    if (!motion_fn_.fs) {
+        id<MTLLibrary> lib = Library(std::string(kMotionMsl));
+        motion_fn_ = {[lib newFunctionWithName:@"motion_vs"], [lib newFunctionWithName:@"motion_fs"]};
+        if (!motion_fn_.vs || !motion_fn_.fs) return;
+    }
+    if (!motion_now_ || motion_now_.width != rt.w || motion_now_.height != rt.h) {
+        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:kBgra width:rt.w height:rt.h mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageShaderRead;
+        motion_now_ = [dev_ newTextureWithDescriptor:td];
+        motion_past_ = [dev_ newTextureWithDescriptor:td];
+        motion_past_frame_ = ~0ull;
+        if (!motion_now_ || !motion_past_) {
+            motion_now_ = motion_past_ = nil;
+            return;
+        }
+    }
+    id<MTLBlitCommandEncoder> b = Blitter();
+    [b copyFromTexture:rt.res toTexture:motion_now_];
+    [b endEncoding];
+    const bool past = motion_past_frame_ + 1 == presents_;
+    struct {
+        float proj[4], proj_was[4], depth[4], box_lo[4], box_hi[4], still[16];
+        MotionSet::Car car[kMotionCars];
+        float opts[4];
+    } c{};
+    std::memcpy(c.proj, set.proj, sizeof(c.proj));
+    std::memcpy(c.proj_was, set.proj_was, sizeof(c.proj_was));
+    std::memcpy(c.depth, set.depth, sizeof(c.depth));
+    std::memcpy(c.box_lo, set.box_lo, sizeof(c.box_lo));
+    std::memcpy(c.box_hi, set.box_hi, sizeof(c.box_hi));
+    std::memcpy(c.still, set.still, sizeof(c.still));
+    std::copy(set.car, set.car + kMotionCars, c.car);
+    c.opts[0] = float(a.motion_debug), c.opts[1] = float(set.cars), c.opts[2] = set.valid && past ? 1.0f : 0.0f;
+    const bool twin = rt.ms && !rt.ms_stale;
+    if (twin) {
+        EndEncoder();
+        OpenPass(rt.ms, nil, rt.res, nil);
+    }
+    SetPassTarget(twin ? rt.ms : rt.res, nil, rt.w, rt.h);
+    id<MTLTexture> tex[3] = {ds.res, motion_now_, motion_past_};
+    FullScreen(motion_fn_, reinterpret_cast<const float*>(&c), uint32_t(sizeof(c) / sizeof(float)), tex, 3, false, no_depth_);
+    if (!twin && rt.ms) rt.ms_stale = true;
+    rt.drawn = true;
+    std::swap(motion_now_, motion_past_);
+    motion_past_frame_ = presents_;
+}
+
 void MetalBackend::LensBlur(const State& s, const DrawAdjust& a) {
     TextureDesc d;
     if (!s.rt.header || !s.textures[0] || !Describe(s.textures[0], d)) return;
@@ -2002,6 +2128,10 @@ void MetalBackend::LensBlur(const State& s, const DrawAdjust& a) {
         return;
     }
     FlushClears();
+    if (a.motion && a.motion_debug) {
+        MotionView(*rt, ds, a);
+        return;
+    }
     const uint32_t w = std::max(1u, rt->w / 2), h = std::max(1u, rt->h / 2);
     if (!lens_half_ || lens_half_.width != w || lens_half_.height != h) {
         MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:w height:h mipmapped:NO];

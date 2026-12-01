@@ -301,6 +301,23 @@ struct SelfLamp {
     uint32_t map = 0;
 };
 
+// DrawAdjust::motion: how a pixel's place in this frame's view was placed in the last frame's. Matrices are of row
+// vectors, view space to view space. proj: the projection's x and y scales and offsets (m00, m11, m20, m21), and
+// proj_was the last frame's (a replay camera zooms); depth: the
+// far plane, then the clip w's m23 and m33; the depth buffer's 0..1 is the view depth over the far plane. still: for
+// what stands still. A pixel inside box_lo to box_hi once taken by a car's to_car into the car's own frame moves by that
+// car's move instead, except one below box_lo.w that faces along the car's up axis (the road under it). valid false: no
+// last frame (the first, or after a cut)
+constexpr uint32_t kMotionCars = 8;
+struct MotionSet {
+    float proj[4] = {}, proj_was[4] = {}, depth[4] = {}, box_lo[4] = {}, box_hi[4] = {}, still[16] = {};
+    struct Car {
+        float to_car[16] = {}, move[16] = {};
+    } car[kMotionCars];
+    uint32_t cars = 0;
+    bool valid = false;
+};
+
 struct DrawAdjust {
     bool depth_test = true;
     bool skip = false;
@@ -360,6 +377,12 @@ struct DrawAdjust {
     bool lens = false;
     float lens_near = 0, lens_far = 1, lens_radius = 0;
     uint32_t lens_debug = 0;
+    // motion (with lens): the frame's motion, kept by the caller until the frame is drawn. motion_debug, in place of the
+    // lens blur: 1 the motion as colours (hue its way, strength its length), 2 the cars' pixels tinted, 3 red how far the
+    // last frame carried over by the motion is from this one, green how far it is as it was, blue 1 on a car's pixels
+    // (0.5 where the pixel was outside the last frame); 4 as 3, green how far with the cars taken to stand still
+    const MotionSet* motion = nullptr;
+    uint32_t motion_debug = 0;
     uint32_t LightsKey() const {
         return lights ? uint32_t(std::min<uint8_t>(lights, 4)) | uint32_t(lights_reg) << 8 | uint32_t(lights_place & 15) << 16 |
                             uint32_t(lights_normal & 15) << 20
