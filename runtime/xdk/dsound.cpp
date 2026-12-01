@@ -550,6 +550,14 @@ constexpr float kMixBinGain = 1.0f / float(1u << XDK_DSound_MixBinHeadroom);
 constexpr uint32_t kMixChannels = 6;
 Voice* Find(uint32_t obj);
 
+// what a bin's senders play beside it, for app fx_source: their sends and direct levels, as squares summed over a
+// block, and the loudest sender's filters; and the ratios of the block before, to glide from
+struct FxBeside {
+    double send = 0, left = 0, right = 0, reverb = 0;
+    float loudest = 0, lp_g = 0, lp_k = 1, lp_mix = 0, eq_g = 0, eq_k = 1, eq_gain = 0;
+    float was[3] = {};
+};
+FxBeside g_beside[32];
 // the title's level for what a voice plays beside its effect bin (app sender_dry_level), 1 for none
 float SenderDryLevel(const Voice& v) {
     if (!app::kGame.sender_dry_level || !g_fx_taken) return 1.0f;
@@ -643,7 +651,7 @@ void Levels(Voice& v, float g[kMixChannels][2], float* reverb = nullptr) {
     const bool sends_stereo = !speakers && channels == 2;
     const float send_level = !speakers && app::kGame.send_level ? std::clamp(app::kGame.send_level(), 0.0f, 1.0f) : 1.0f;
     float (*const level_of)() = v.stream && v.tag == 1 ? app::kGame.pcm_stream_level : app::kGame.other_voice_level;
-    const float stream_level = (level_of ? level_of() : 1.0f) * SenderLevel(v) * (v.fxin >= 0 ? 1.0f : SenderDryLevel(v));
+    const float stream_level = (level_of ? level_of() : 1.0f) * SenderLevel(v);
     for (uint32_t c = 0; c < kMixChannels; c++) {
         g[c][0] = g[c][1] = 0;
         if (c >= channels) continue;
@@ -921,6 +929,7 @@ void RenderPiece(float* out, uint32_t frames) {
         if (g_fx_cap_voices) std::fprintf(g_fx_cap_voices, "t %.2f s\n", double(g_fx_cap_time) / audio::kRate);
     }
     for (FxWatch& w : g_fx_watch) w.senders = 0, w.send_sum = 0;
+    for (FxBeside& b : g_beside) b.send = b.left = b.right = b.reverb = 0, b.loudest = 0;
     if (capture)
         for (uint32_t b = 0; b < 32; b++) {
             FxCapture& c = g_fx_cap[b];
@@ -933,6 +942,29 @@ void RenderPiece(float* out, uint32_t frames) {
         if (solo_obj && obj != solo_obj) continue;
         float g[kMixChannels][2], rv = 0;
         Levels(v, g, reverb ? &rv : nullptr);
+        if (g_fx_taken && app::kGame.fx_source) {
+            float into[8];
+            uint8_t channel[8];
+            if (FxSends(v, into, channel))
+                for (uint32_t k = 0; k < std::min<uint32_t>(v.nbins, 8); k++) {
+                    const uint32_t b = v.bin[k];
+                    if (!(into[k] > 0) || !FxTaken(b)) continue;
+                    FxBeside& to = g_beside[b];
+                    to.send += double(into[k]) * into[k];
+                    to.left += double(g[channel[k]][0]) * g[channel[k]][0];
+                    to.right += double(g[channel[k]][1]) * g[channel[k]][1];
+                    to.reverb += double(rv) * rv;
+                    if (into[k] > to.loudest) {
+                        to.loudest = into[k];
+                        to.lp_g = v.lp_g_to, to.lp_k = v.lp_k_to, to.lp_mix = v.filtered ? v.lp_mix_to : 0;
+                        to.eq_g = v.eq_g_to, to.eq_k = v.eq_k_to, to.eq_gain = v.eq ? v.eq_gain_to : 0;
+                    }
+                }
+        }
+        if (const float beside = SenderDryLevel(v); beside != 1.0f) {
+            for (auto& channel : g) channel[0] *= beside, channel[1] *= beside;
+            rv *= beside;
+        }
         // the levels at the block's start: the last block's end, or silence for a voice not mixed then
         float g0[kMixChannels][2] = {};
         const bool fresh = v.mixed_in + 1 != block;
@@ -1151,6 +1183,28 @@ void RenderPiece(float* out, uint32_t frames) {
         };
         for (uint32_t b = 0; b < 32; b++)
             if (FxTaken(b)) g_fx_watch[b].pre_rms = rms(g_fx_in[b]);
+        for (uint32_t e = 0; e < g_effects.size() && app::kGame.fx_source; e++) {
+            FxEffect& fx = g_effects[e];
+            if (fx.in < 0 || fx.in != fx.out || !FxTaken(uint32_t(fx.in))) continue;
+            FxBeside& b = g_beside[fx.in];
+            app::FxSource source{e, fx.state.data(), uint32_t(fx.state.size()), uint32_t(fx.in), frames, g_fx_in[fx.in].data(),
+                                 b.lp_g, b.lp_k, b.lp_mix, b.eq_g, b.eq_k, b.eq_gain, nullptr};
+            app::kGame.fx_source(source);
+            float now[3] = {b.was[0], b.was[1], b.was[2]};
+            if (b.send > 0) {
+                now[0] = float(std::sqrt(b.left / b.send)), now[1] = float(std::sqrt(b.right / b.send));
+                now[2] = float(std::sqrt(b.reverb / b.send));
+            }
+            if (source.beside)
+                for (uint32_t i = 0; i < frames; i++) {
+                    const float w = float(i + 1) / float(frames), x = source.beside[i];
+                    if (!std::isfinite(x)) continue;
+                    out[i * 2] += x * (b.was[0] + (now[0] - b.was[0]) * w);
+                    out[i * 2 + 1] += x * (b.was[1] + (now[1] - b.was[1]) * w);
+                    if (reverb) g_reverb_in[i] += x * (b.was[2] + (now[2] - b.was[2]) * w);
+                }
+            std::copy(now, now + 3, b.was);
+        }
         for (uint32_t e = 0; e < g_effects.size(); e++) {
             FxEffect& fx = g_effects[e];
             if (fx.in < 0 || fx.in != fx.out || !FxTaken(uint32_t(fx.in)) || !app::kGame.dsp_effect) continue;

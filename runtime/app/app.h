@@ -187,6 +187,21 @@ struct MenuSection {
     const std::vector<MenuRow>* rows;
 };
 
+// an FX-in voice's bin before its effect (GameInfo::fx_source)
+struct FxSource {
+    uint32_t effect;    // the effect that works the bin, and its state words
+    int32_t* state;
+    uint32_t words;
+    uint32_t bin, frames;
+    float* samples;     // the voices' sum, worked in place
+    // the loudest sender's own filters (SetFilter), as the mixer runs them at the end of the block: a state variable low
+    // pass (g, k, mixed in by lp_mix) then a parametric peak (eq_g, eq_k, eq_gain); mix and gain 0 when off
+    float lp_g, lp_k, lp_mix, eq_g, eq_k, eq_gain;
+    // out: a signal of the title's to play beside the bin, frames long, or null. The mixer plays it to the left and right
+    // speakers and the reverb at the levels the senders' direct copies have for each unit of their send into the bin
+    const float* beside;
+};
+
 struct GameInfo {
     const wchar_t* title;        // window and splash
     const wchar_t* short_title;  // message boxes
@@ -314,8 +329,12 @@ struct GameInfo {
     float (*sender_level)(uint32_t bin) = nullptr;
     // a further level, by mix bin, for only what a voice sending to that bin plays beside it: its speaker levels and
     // reverb send, not its send into the bin (1 leaves it). For a title that puts its own sound in an FX-in voice's
-    // bin (dsp_effect) and so has to quiet the voices' direct copy too (PGR2's engine synth)
+    // bin (fx_source) and so has to quiet the voices' direct copy too (PGR2's engine synth)
     float (*sender_dry_level)(uint32_t bin) = nullptr;
+    // the sum of an FX-in voice's bin before the effect that works it: the title may change the samples, to put a
+    // sound of its own where the voices' are, and give what to play beside the bin as the voices' direct copies are.
+    // Called before dsp_effect for the same bins, same thread and lock
+    void (*fx_source)(FxSource& bin) = nullptr;
     // the title's 3D sound positions have +x to the left (DirectSound's is to the right): Project Gotham Racing's head relative
     // ones do, so a car passing on the right was heard on the left
     bool sound_x_left = false;
