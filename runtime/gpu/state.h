@@ -377,11 +377,15 @@ struct DrawAdjust {
     bool lens = false;
     float lens_near = 0, lens_far = 1, lens_radius = 0;
     uint32_t lens_debug = 0;
-    // motion (with lens): the frame's motion, kept by the caller until the frame is drawn. motion_debug, in place of the
+    // motion: the frame's motion, kept by the caller until the frame is drawn; for a title's depth of field blend as lens,
+    // with it or not. motion_shutter over 0: the colour target is motion blurred after the lens blur, or after the draw
+    // itself where lens is false, each pixel smeared along that share of its motion since the last frame (0.5: a film
+    // camera's half open shutter). motion_debug (with lens), in place of the
     // lens blur: 1 the motion as colours (hue its way, strength its length), 2 the cars' pixels tinted, 3 red how far the
     // last frame carried over by the motion is from this one, green how far it is as it was, blue 1 on a car's pixels
     // (0.5 where the pixel was outside the last frame); 4 as 3, green how far with the cars taken to stand still
     const MotionSet* motion = nullptr;
+    float motion_shutter = 0;
     uint32_t motion_debug = 0;
     uint32_t LightsKey() const {
         return lights ? uint32_t(std::min<uint8_t>(lights, 4)) | uint32_t(lights_reg) << 8 | uint32_t(lights_place & 15) << 16 |
