@@ -641,6 +641,16 @@ private:
                     id<MTLDepthStencilState> depth, uint32_t stencil_ref = 0);
     void Blit(id<MTLTexture> src, const float uvrect[4], const BlitOptions& o);
     void LensBlur(const State& s, const DrawAdjust& a);  // DrawAdjust::lens
+    void MotionView(Target& rt, Target& ds, const DrawAdjust& a);  // DrawAdjust::motion_debug
+    void MotionBlur(Target& rt, Target& ds, const DrawAdjust& a);  // DrawAdjust::motion_shutter
+    Target* LensDepth(const State& s);  // the depth buffer a title's depth of field blend reads
+    bool MotionFunctions();
+    id<MTLTexture> motion_now_ = nil, motion_past_ = nil;  // this frame's and the last's picture before any blur
+    uint64_t motion_past_frame_ = ~0ull;
+    PassFn motion_fn_{}, motion_vel_fn_{}, motion_across_fn_{}, motion_down_fn_{}, motion_near_fn_{}, motion_blur_fn_{};
+    // MotionBlur's: the picture to blur; each pixel's blur (x, y in pixels, view depth in metres, length); the longest
+    // in each tile's rows, in each tile, and in each tile and the eight around it
+    id<MTLTexture> motion_colour_ = nil, motion_vel_ = nil, motion_rows_ = nil, motion_tile_ = nil, motion_near_ = nil;
     id<MTLTexture> lens_half_ = nil, lens_gather_ = nil;  // half the target's size: colour and signed blur size, and the blur
     bool DepthCopy(const State& s);
     void ClearWhole(Target& t, uint32_t flags, const float colour[4], float z, uint32_t stencil);
@@ -1984,16 +1994,323 @@ float4 psmix(O i) : SV_Target {
 }
 )";
 
-void MetalBackend::LensBlur(const State& s, const DrawAdjust& a) {
+// DrawAdjust::motion: each pixel's motion since the last frame, shown (motion_debug) or blurred along (motion_shutter).
+// The blur is McGuire et al's reconstruction filter ("A Reconstruction Filter for Plausible Motion Blur", 2012): the
+// longest blur in each tile and its neighbours is found, and each pixel gathers along it, taking from each tap what
+// would have smeared over this pixel: a blurred thing in front, or anything behind where this pixel is itself blurred.
+// A still car in front of a rushing road so stays sharp, and takes none of the road's smear.
+static const char* kMotionMsl = R"(
+#include <metal_stdlib>
+using namespace metal;
+struct Car { float4x4 to_car; float4x4 move; };
+// opts: the debug view, the cars, whether there is a last picture, a tile's size in pixels (the longest blur each way);
+// more: the share of the motion blurred each way from the pixel, the picture's width and height
+struct Motion { float4 proj; float4 proj_was; float4 depth; float4 box_lo; float4 box_hi; float4x4 still; Car car[8]; float4 opts; float4 more; };
+struct VOut { float4 p [[position]]; float2 uv; };
+vertex VOut motion_vs(uint id [[vertex_id]]) {
+    VOut o;
+    o.uv = float2((id << 1) & 2, id & 2);
+    o.p = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return o;
+}
+struct Moved {
+    int car;          // the car whose pixel it is, -1 none
+    float vz;         // view depth, metres
+    float3 at;        // its place in this frame's view
+    float2 was_uv;    // where it was in the last frame's picture
+    bool ahead;       // that was in front of the camera
+};
+// across_x, across_y: how the place changes to the next pixel each way (a fragment's derivatives)
+static float3 place_of(constant Motion& m, float2 uv, float z) {
+    float vz = z * m.depth.x;
+    float cw = vz * m.depth.y + m.depth.z;
+    float2 ndc = float2(uv.x * 2 - 1, 1 - uv.y * 2);
+    return float3((ndc * cw - vz * m.proj.zw) / m.proj.xy, vz);
+}
+static Moved moved(constant Motion& m, float2 uv, float3 at, float3 face) {
+    Moved o;
+    o.car = -1, o.at = at, o.vz = at.z;
+    for (int k = 0; k < int(m.opts.y); k++) {
+        float3 q = (m.car[k].to_car * float4(at, 1)).xyz;
+        // low in the box and facing along the car's up axis: the road under it, which stands still
+        bool road = q.y < m.box_lo.w && abs((m.car[k].to_car * float4(face, 0)).y) > 0.85;
+        if (all(q >= m.box_lo.xyz) && all(q <= m.box_hi.xyz) && !road) {
+            o.car = k;
+            break;
+        }
+    }
+    float3 was = ((o.car >= 0 ? m.car[o.car].move : m.still) * float4(at, 1)).xyz;
+    float pw = was.z * m.depth.y + m.depth.z;
+    o.ahead = pw > 0.01;
+    float2 pndc = (was.xy * m.proj_was.xy + was.z * m.proj_was.zw) / max(pw, 0.01);
+    o.was_uv = float2((pndc.x + 1) * 0.5, (1 - pndc.y) * 0.5);
+    return o;
+}
+// the surface's way at a place, from the places of the pixels beside it
+static float3 face_of(float3 at) {
+    float3 across = cross(dfdx(at), dfdy(at));
+    return across / max(length(across), 1e-12);
+}
+fragment float4 motion_fs(VOut i [[stage_in]], constant Motion& m [[buffer(0)]], depth2d<float> zbuf [[texture(0)]],
+                          texture2d<float> now [[texture(1)]], texture2d<float> past [[texture(2)]]) {
+    constexpr sampler point(filter::nearest, address::clamp_to_edge);
+    constexpr sampler linear(filter::linear, address::clamp_to_edge);
+    float3 c = now.sample(point, i.uv).rgb;
+    int mode = int(m.opts.x);
+    bool valid = m.opts.z > 0;
+    float3 at = place_of(m, i.uv, zbuf.sample(point, i.uv));
+    Moved o = moved(m, i.uv, at, face_of(at));
+    int car = o.car;
+    float2 puv = o.was_uv;
+    bool seen = o.ahead && all(puv >= 0) && all(puv <= 1);
+    float2 pixels = (i.uv - puv) * float2(now.get_width(), now.get_height());
+    if (mode == 2) {
+        const float3 tint[8] = {float3(1, 0, 0), float3(0, 1, 0), float3(0, 0.4, 1), float3(1, 1, 0), float3(1, 0, 1), float3(0, 1, 1), float3(1, 0.5, 0), float3(0.6, 0.3, 1)};
+        return float4(car >= 0 ? mix(c, tint[car], 0.55) : c, 1);
+    }
+    if (!valid) return float4(c * 0.25, 1);
+    if (mode == 3 || mode == 4) {
+        const float3 luma = float3(0.299, 0.587, 0.114);
+        if (!seen) return float4(0, 0, 0.5, 1);
+        float carried = abs(dot(past.sample(linear, puv).rgb - c, luma));
+        float as_it_was = abs(dot(past.sample(linear, i.uv).rgb - c, luma));
+        if (mode == 4) {  // in its place: carried over as though every car stood still
+            float3 stood = (m.still * float4(at, 1)).xyz;
+            float sw = stood.z * m.depth.y + m.depth.z;
+            float2 sndc = (stood.xy * m.proj_was.xy + stood.z * m.proj_was.zw) / sw;
+            as_it_was = abs(dot(past.sample(linear, float2((sndc.x + 1) * 0.5, (1 - sndc.y) * 0.5)).rgb - c, luma));
+        }
+        return float4(saturate(carried * 4), saturate(as_it_was * 4), car >= 0 ? 1 : 0, 1);
+    }
+    // 3% of the picture's height or more at full strength
+    float len = length(pixels);
+    float strength = saturate(len / (0.03 * now.get_height()));
+    float angle = atan2(pixels.y, pixels.x);
+    float3 hue = saturate(abs(fract(angle / 6.2831853 + float3(0, 2.0 / 3.0, 1.0 / 3.0)) * 6 - 3) - 1);
+    float3 grey = float3(dot(c, float3(0.299, 0.587, 0.114))) * 0.45;
+    return float4(mix(grey, hue, strength), 1);
+}
+// each pixel's blur: how far it reaches each way (x, y in pixels, no more than a tile), its view depth, the length
+fragment float4 motion_vel_fs(VOut i [[stage_in]], constant Motion& m [[buffer(0)]], depth2d<float> zbuf [[texture(0)]]) {
+    constexpr sampler point(filter::nearest, address::clamp_to_edge);
+    float3 at = place_of(m, i.uv, zbuf.sample(point, i.uv));
+    Moved o = moved(m, i.uv, at, face_of(at));
+    float2 v = o.ahead ? (i.uv - o.was_uv) * m.more.yz * m.more.x : float2(0);
+    float len = length(v);
+    if (len > m.opts.w) v *= m.opts.w / len, len = m.opts.w;
+    return float4(v, o.vz, len);
+}
+// the longest blur of a tile's width in each row, then of its height; then of the tiles around
+fragment float4 motion_across_fs(VOut i [[stage_in]], constant Motion& m [[buffer(0)]], texture2d<float> vel [[texture(0)]]) {
+    int k = int(m.opts.w);
+    uint2 at = uint2(i.p.xy);
+    float4 best = float4(0);
+    for (int x = 0; x < k; x++) {
+        float4 v = vel.read(uint2(min(at.x * k + x, vel.get_width() - 1), at.y));
+        if (v.w > best.w) best = v;
+    }
+    return best;
+}
+fragment float4 motion_down_fs(VOut i [[stage_in]], constant Motion& m [[buffer(0)]], texture2d<float> rows [[texture(0)]]) {
+    int k = int(m.opts.w);
+    uint2 at = uint2(i.p.xy);
+    float4 best = float4(0);
+    for (int y = 0; y < k; y++) {
+        float4 v = rows.read(uint2(at.x, min(at.y * k + y, rows.get_height() - 1)));
+        if (v.w > best.w) best = v;
+    }
+    return best;
+}
+fragment float4 motion_near_fs(VOut i [[stage_in]], texture2d<float> tiles [[texture(0)]]) {
+    int2 at = int2(i.p.xy), last = int2(tiles.get_width(), tiles.get_height()) - 1;
+    float4 best = float4(0);
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+            float4 v = tiles.read(uint2(clamp(at + int2(x, y), int2(0), last)));
+            if (v.w > best.w) best = v;
+        }
+    return best;
+}
+// how far za counts as no farther than zb: 1 up to zb, 0 from a little beyond it
+static float no_farther(float za, float zb) { return saturate(1 - (za - zb) / (0.1 + 0.02 * zb)); }
+fragment float4 motion_blur_fs(VOut i [[stage_in]], constant Motion& m [[buffer(0)]], texture2d<float> now [[texture(0)]],
+                               texture2d<float> vel [[texture(1)]], texture2d<float> near_tiles [[texture(2)]]) {
+    constexpr sampler linear(filter::linear, address::clamp_to_edge);
+    float2 px = i.p.xy;
+    // a still pattern of noise: the taps' places along the blur, and which tile at a tile's edge, so neither shows as bands
+    float noise = fract(52.9829189 * fract(dot(floor(px), float2(0.06711056, 0.00583715))));
+    float other = fract(52.9829189 * fract(dot(floor(px).yx + 17, float2(0.06711056, 0.00583715))));
+    int2 tile = clamp(int2((px + (float2(noise, other) - 0.5) * m.opts.w * 0.25) / m.opts.w), int2(0),
+                      int2(near_tiles.get_width(), near_tiles.get_height()) - 1);
+    float4 most = near_tiles.read(uint2(tile));
+    if (most.w < 0.5) discard_fragment();  // nothing near moves: the picture, and its samples, as they are
+    uint2 here = uint2(px);
+    float4 own = vel.read(here);
+    float mine = max(own.w, 0.5);
+    int taps = clamp(int(ceil(most.w * 0.5)), 8, 16);
+    float total = 1 / mine;
+    float3 sum = now.read(here).rgb * total;
+    float2 size = m.more.yz;
+    float2 long_way = most.xy / most.w;
+    float2 own_way = own.w > 1 ? own.xy / own.w : long_way;
+    for (int k = 0; k < taps; k++) {
+        float t = (k + 0.5 + (noise - 0.5)) / taps * 2 - 1;
+        // every other tap along the pixel's own motion, for what turns or crosses the longest one
+        float2 way = (k & 1) ? own_way : long_way;
+        float2 at = clamp(px + way * (t * most.w), float2(0.5), size - 0.5);
+        float4 y = vel.read(uint2(at));
+        float d = length(at - px);
+        float his = max(y.w, 0.5);
+        float cone_his = saturate(1 - d / his), cone_mine = saturate(1 - d / mine);
+        float both = (1 - smoothstep(0.95 * his, 1.05 * his, d)) * (1 - smoothstep(0.95 * mine, 1.05 * mine, d));
+        float w = no_farther(y.z, own.z) * cone_his + no_farther(own.z, y.z) * cone_mine + both * 2;
+        sum += now.sample(linear, at / size).rgb * w;
+        total += w;
+    }
+    return float4(sum / total, 1);
+}
+)";
+
+bool MetalBackend::MotionFunctions() {
+    if (motion_fn_.fs) return true;
+    id<MTLLibrary> lib = Library(std::string(kMotionMsl));
+    id<MTLFunction> vs = [lib newFunctionWithName:@"motion_vs"];
+    auto fn = [&](NSString* name) { return PassFn{vs, [lib newFunctionWithName:name]}; };
+    motion_vel_fn_ = fn(@"motion_vel_fs"), motion_across_fn_ = fn(@"motion_across_fs"), motion_down_fn_ = fn(@"motion_down_fs");
+    motion_near_fn_ = fn(@"motion_near_fs"), motion_blur_fn_ = fn(@"motion_blur_fs"), motion_fn_ = fn(@"motion_fs");
+    const bool ok = vs && motion_fn_.fs && motion_vel_fn_.fs && motion_across_fn_.fs && motion_down_fn_.fs && motion_near_fn_.fs &&
+                    motion_blur_fn_.fs;
+    if (!ok) motion_fn_ = {};
+    return ok;
+}
+
+namespace {
+struct MotionConstants {  // kMotionMsl's Motion
+    float proj[4], proj_was[4], depth[4], box_lo[4], box_hi[4], still[16];
+    MotionSet::Car car[kMotionCars];
+    float opts[4], more[4];
+};
+MotionConstants Constants(const MotionSet& set) {
+    MotionConstants c{};
+    std::memcpy(c.proj, set.proj, sizeof(c.proj));
+    std::memcpy(c.proj_was, set.proj_was, sizeof(c.proj_was));
+    std::memcpy(c.depth, set.depth, sizeof(c.depth));
+    std::memcpy(c.box_lo, set.box_lo, sizeof(c.box_lo));
+    std::memcpy(c.box_hi, set.box_hi, sizeof(c.box_hi));
+    std::memcpy(c.still, set.still, sizeof(c.still));
+    std::copy(set.car, set.car + kMotionCars, c.car);
+    c.opts[1] = float(set.cars);
+    return c;
+}
+}  // namespace
+
+void MetalBackend::MotionView(Target& rt, Target& ds, const DrawAdjust& a) {
+    const MotionSet& set = *a.motion;
+    if (!MotionFunctions()) return;
+    if (!motion_now_ || motion_now_.width != rt.w || motion_now_.height != rt.h) {
+        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:kBgra width:rt.w height:rt.h mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageShaderRead;
+        motion_now_ = [dev_ newTextureWithDescriptor:td];
+        motion_past_ = [dev_ newTextureWithDescriptor:td];
+        motion_past_frame_ = ~0ull;
+        if (!motion_now_ || !motion_past_) {
+            motion_now_ = motion_past_ = nil;
+            return;
+        }
+    }
+    id<MTLBlitCommandEncoder> b = Blitter();
+    [b copyFromTexture:rt.res toTexture:motion_now_];
+    [b endEncoding];
+    const bool past = motion_past_frame_ + 1 == presents_;
+    MotionConstants c = Constants(set);
+    c.opts[0] = float(a.motion_debug), c.opts[2] = set.valid && past ? 1.0f : 0.0f;
+    const bool twin = rt.ms && !rt.ms_stale;
+    if (twin) {
+        EndEncoder();
+        OpenPass(rt.ms, nil, rt.res, nil);
+    }
+    SetPassTarget(twin ? rt.ms : rt.res, nil, rt.w, rt.h);
+    id<MTLTexture> tex[3] = {ds.res, motion_now_, motion_past_};
+    FullScreen(motion_fn_, reinterpret_cast<const float*>(&c), uint32_t(sizeof(c) / sizeof(float)), tex, 3, false, no_depth_);
+    if (!twin && rt.ms) rt.ms_stale = true;
+    rt.drawn = true;
+    std::swap(motion_now_, motion_past_);
+    motion_past_frame_ = presents_;
+}
+
+void MetalBackend::MotionBlur(Target& rt, Target& ds, const DrawAdjust& a) {
+    if (!a.motion || !a.motion->valid || !(a.motion_shutter > 0) || !MotionFunctions()) return;
+    // the longest blur each way, 3% of the picture's height, and so the tiles' size
+    const uint32_t k = std::clamp(uint32_t(float(rt.h) * 0.03f + 0.5f), 8u, 96u);
+    const uint32_t tw = (rt.w + k - 1) / k, th = (rt.h + k - 1) / k;
+    if (!motion_colour_ || motion_colour_.width != rt.w || motion_colour_.height != rt.h) {
+        auto make = [&](MTLPixelFormat f, uint32_t w, uint32_t h, MTLTextureUsage usage) {
+            MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
+            td.storageMode = MTLStorageModePrivate;
+            td.usage = usage;
+            return [dev_ newTextureWithDescriptor:td];
+        };
+        const MTLTextureUsage drawn = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        motion_colour_ = make(kBgra, rt.w, rt.h, MTLTextureUsageShaderRead);
+        motion_vel_ = make(MTLPixelFormatRGBA16Float, rt.w, rt.h, drawn);
+        motion_rows_ = make(MTLPixelFormatRGBA16Float, tw, rt.h, drawn);
+        motion_tile_ = make(MTLPixelFormatRGBA16Float, tw, th, drawn);
+        motion_near_ = make(MTLPixelFormatRGBA16Float, tw, th, drawn);
+        if (!motion_colour_ || !motion_vel_ || !motion_rows_ || !motion_tile_ || !motion_near_) {
+            motion_colour_ = nil;
+            return;
+        }
+        LOGR("metal: motion blur: %ux%u, tiles of %u", rt.w, rt.h, k);
+    }
+    id<MTLBlitCommandEncoder> b = Blitter();  // ending the pass before resolves what it drew
+    [b copyFromTexture:rt.res toTexture:motion_colour_];
+    [b endEncoding];
+    MotionConstants c = Constants(*a.motion);
+    c.opts[3] = float(k);
+    c.more[0] = a.motion_shutter * 0.5f, c.more[1] = float(rt.w), c.more[2] = float(rt.h);
+    const float* cb = reinterpret_cast<const float*>(&c);
+    const uint32_t n = uint32_t(sizeof(c) / sizeof(float));
+    id<MTLTexture> one = ds.res;
+    SetPassTarget(motion_vel_, nil, rt.w, rt.h);
+    FullScreen(motion_vel_fn_, cb, n, &one, 1, false, no_depth_);
+    one = motion_vel_;
+    SetPassTarget(motion_rows_, nil, tw, rt.h);
+    FullScreen(motion_across_fn_, cb, n, &one, 1, false, no_depth_);
+    one = motion_rows_;
+    SetPassTarget(motion_tile_, nil, tw, th);
+    FullScreen(motion_down_fn_, cb, n, &one, 1, false, no_depth_);
+    one = motion_tile_;
+    SetPassTarget(motion_near_, nil, tw, th);
+    FullScreen(motion_near_fn_, cb, n, &one, 1, false, no_depth_);
+    const bool twin = rt.ms && !rt.ms_stale;
+    if (twin) {
+        EndEncoder();
+        OpenPass(rt.ms, nil, rt.res, nil);
+    }
+    SetPassTarget(twin ? rt.ms : rt.res, nil, rt.w, rt.h);
+    id<MTLTexture> tex[3] = {motion_colour_, motion_vel_, motion_near_};
+    FullScreen(motion_blur_fn_, cb, n, tex, 3, false, no_depth_);
+    if (!twin && rt.ms) rt.ms_stale = true;
+    rt.drawn = true;
+}
+
+Target* MetalBackend::LensDepth(const State& s) {
     TextureDesc d;
-    if (!s.rt.header || !s.textures[0] || !Describe(s.textures[0], d)) return;
+    if (!s.textures[0] || !Describe(s.textures[0], d)) return nullptr;
     auto di = targets_.find(SizedTargetKey(d.data, true, d.width, d.height));
+    return di != targets_.end() && di->second.depth ? &di->second : nullptr;
+}
+
+void MetalBackend::LensBlur(const State& s, const DrawAdjust& a) {
+    if (!s.rt.header) return;
     Target* rt = EnsureTarget(s.rt, false);
-    if (!rt || di == targets_.end() || !di->second.depth) {
-        LOG_FIRST(4, "metal: lens blur: no depth buffer for the draw (texture %08X)", d.data);
+    Target* depth = LensDepth(s);
+    if (!rt || !depth) {
+        LOG_FIRST(4, "metal: lens blur: no depth buffer for the draw");
         return;
     }
-    Target& ds = di->second;
+    Target& ds = *depth;
     const PassFn half = PassFunctions(kLensHlsl, "vs", "pshalf"), gather = PassFunctions(kLensHlsl, "vs", "psgather"),
                  mix = PassFunctions(kLensHlsl, "vs", "psmix");
     if (!half.fs || !gather.fs || !mix.fs) {
@@ -2002,6 +2319,10 @@ void MetalBackend::LensBlur(const State& s, const DrawAdjust& a) {
         return;
     }
     FlushClears();
+    if (a.motion && a.motion_debug) {
+        MotionView(*rt, ds, a);
+        return;
+    }
     const uint32_t w = std::max(1u, rt->w / 2), h = std::max(1u, rt->h / 2);
     if (!lens_half_ || lens_half_.width != w || lens_half_.height != h) {
         MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:w height:h mipmapped:NO];
@@ -2039,6 +2360,7 @@ void MetalBackend::LensBlur(const State& s, const DrawAdjust& a) {
     FullScreen(mix, c, 12, t2, 3, true, no_depth_);
     if (!twin && rt->ms) rt->ms_stale = true;
     rt->drawn = true;
+    MotionBlur(*rt, ds, a);
 }
 
 // a depth buffer drawn as colour into another depth buffer's memory: copied as depth
@@ -3544,6 +3866,11 @@ void MetalBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         }
         lap.Mark(perf::kStGeometry);
         if (counting) [enc_ setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+        // after a title's own depth of field blend, left as it is (adjust.lens false)
+        if (adjust.motion_shutter > 0 && bound_rt_ && !counting) {
+            Target* rt = bound_rt_;
+            if (Target* depth = LensDepth(s)) MotionBlur(*rt, *depth, adjust);
+        }
     }
 }
 
