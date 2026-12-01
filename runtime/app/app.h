@@ -312,6 +312,10 @@ struct GameInfo {
     // mix: its speaker levels, its effect sends and its reverb send alike. A voice with several such bins takes the first
     // one's other than 1. Project Gotham Racing's player engine: its car's effect bin
     float (*sender_level)(uint32_t bin) = nullptr;
+    // a further level, by mix bin, for only what a voice sending to that bin plays beside it: its speaker levels and
+    // reverb send, not its send into the bin (1 leaves it). For a title that puts its own sound in an FX-in voice's
+    // bin (dsp_effect) and so has to quiet the voices' direct copy too (PGR2's engine synth)
+    float (*sender_dry_level)(uint32_t bin) = nullptr;
     // the title's 3D sound positions have +x to the left (DirectSound's is to the right): Project Gotham Racing's head relative
     // ones do, so a car passing on the right was heard on the left
     bool sound_x_left = false;

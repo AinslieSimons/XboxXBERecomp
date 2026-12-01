@@ -550,6 +550,17 @@ constexpr float kMixBinGain = 1.0f / float(1u << XDK_DSound_MixBinHeadroom);
 constexpr uint32_t kMixChannels = 6;
 Voice* Find(uint32_t obj);
 
+// the title's level for what a voice plays beside its effect bin (app sender_dry_level), 1 for none
+float SenderDryLevel(const Voice& v) {
+    if (!app::kGame.sender_dry_level || !g_fx_taken) return 1.0f;
+    for (uint32_t s = 0; s < v.nbins; s++) {
+        const uint32_t b = v.bin[s];
+        if (b >= 32 || v.bin_mb[b] <= -10000 || !((g_fx_taken >> b) & 1)) continue;
+        const float l = app::kGame.sender_dry_level(b);
+        if (l != 1.0f) return std::clamp(l, 0.0f, 1.0f);
+    }
+    return 1.0f;
+}
 // a voice's sends to the bins FX-in voices play, by mix bin slot: the gain into that bin's sum (its level, the voice's
 // volume and headroom, the bin's headroom) and the voice channel the slot carries, as Levels lays the slots out
 // the title's level for a voice by the mix bins it sends to (app sender_level), 1 for none
@@ -632,7 +643,7 @@ void Levels(Voice& v, float g[kMixChannels][2], float* reverb = nullptr) {
     const bool sends_stereo = !speakers && channels == 2;
     const float send_level = !speakers && app::kGame.send_level ? std::clamp(app::kGame.send_level(), 0.0f, 1.0f) : 1.0f;
     float (*const level_of)() = v.stream && v.tag == 1 ? app::kGame.pcm_stream_level : app::kGame.other_voice_level;
-    const float stream_level = (level_of ? level_of() : 1.0f) * SenderLevel(v);
+    const float stream_level = (level_of ? level_of() : 1.0f) * SenderLevel(v) * (v.fxin >= 0 ? 1.0f : SenderDryLevel(v));
     for (uint32_t c = 0; c < kMixChannels; c++) {
         g[c][0] = g[c][1] = 0;
         if (c >= channels) continue;
