@@ -1188,7 +1188,7 @@ void RenderPiece(float* out, uint32_t frames) {
             if (fx.in < 0 || fx.in != fx.out || !FxTaken(uint32_t(fx.in))) continue;
             FxBeside& b = g_beside[fx.in];
             app::FxSource source{e, fx.state.data(), uint32_t(fx.state.size()), uint32_t(fx.in), frames, g_fx_in[fx.in].data(),
-                                 b.lp_g, b.lp_k, b.lp_mix, b.eq_g, b.eq_k, b.eq_gain, nullptr};
+                                 b.lp_g, b.lp_k, b.lp_mix, b.eq_g, b.eq_k, b.eq_gain, nullptr, nullptr};
             app::kGame.fx_source(source);
             float now[3] = {b.was[0], b.was[1], b.was[2]};
             if (b.send > 0) {
@@ -1202,6 +1202,11 @@ void RenderPiece(float* out, uint32_t frames) {
                     out[i * 2] += x * (b.was[0] + (now[0] - b.was[0]) * w);
                     out[i * 2 + 1] += x * (b.was[1] + (now[1] - b.was[1]) * w);
                     if (reverb) g_reverb_in[i] += x * (b.was[2] + (now[2] - b.was[2]) * w);
+                }
+            if (source.beside_reverb && reverb)
+                for (uint32_t i = 0; i < frames; i++) {
+                    const float x = source.beside_reverb[i];
+                    if (std::isfinite(x)) g_reverb_in[i] += x * (b.was[2] + (now[2] - b.was[2]) * float(i + 1) / float(frames));
                 }
             std::copy(now, now + 3, b.was);
         }

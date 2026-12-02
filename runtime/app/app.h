@@ -200,6 +200,8 @@ struct FxSource {
     // out: a signal of the title's to play beside the bin, frames long, or null. The mixer plays it to the left and right
     // speakers and the reverb at the levels the senders' direct copies have for each unit of their send into the bin
     const float* beside;
+    // out: likewise, but to the reverb only (at the same level), or null: more of a sound's echo than its direct sound
+    const float* beside_reverb;
 };
 
 struct GameInfo {
