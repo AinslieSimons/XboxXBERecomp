@@ -556,6 +556,7 @@ struct FxBeside {
     double send = 0, left = 0, right = 0, reverb = 0;
     float loudest = 0, lp_g = 0, lp_k = 1, lp_mix = 0, eq_g = 0, eq_k = 1, eq_gain = 0;
     float was[3] = {};
+    float reverb_scale = 1;
 };
 FxBeside g_beside[32];
 // the title's level for what a voice plays beside its effect bin (app sender_dry_level), 1 for none
@@ -1188,8 +1189,9 @@ void RenderPiece(float* out, uint32_t frames) {
             if (fx.in < 0 || fx.in != fx.out || !FxTaken(uint32_t(fx.in))) continue;
             FxBeside& b = g_beside[fx.in];
             app::FxSource source{e, fx.state.data(), uint32_t(fx.state.size()), uint32_t(fx.in), frames, g_fx_in[fx.in].data(),
-                                 b.lp_g, b.lp_k, b.lp_mix, b.eq_g, b.eq_k, b.eq_gain, nullptr, nullptr};
+                                 b.lp_g, b.lp_k, b.lp_mix, b.eq_g, b.eq_k, b.eq_gain, nullptr, nullptr, 1.0f};
             app::kGame.fx_source(source);
+            b.reverb_scale = std::isfinite(source.reverb_scale) ? std::clamp(source.reverb_scale, 0.0f, 1.0f) : 1.0f;
             float now[3] = {b.was[0], b.was[1], b.was[2]};
             if (b.send > 0) {
                 now[0] = float(std::sqrt(b.left / b.send)), now[1] = float(std::sqrt(b.right / b.send));
@@ -1224,6 +1226,7 @@ void RenderPiece(float* out, uint32_t frames) {
             if (v.fxin < 0 || !FxTaken(uint32_t(v.fxin))) continue;
             float g[kMixChannels][2], rv = 0, g0[kMixChannels][2] = {};
             Levels(v, g, reverb ? &rv : nullptr);
+            rv *= g_beside[v.fxin].reverb_scale;
             FxWatchCheck(v, g, rv);
             if (v.paused) continue;
             const bool fresh = v.mixed_in + 1 != block;

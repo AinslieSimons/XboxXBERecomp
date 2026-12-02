@@ -202,6 +202,8 @@ struct FxSource {
     const float* beside;
     // out: likewise, but to the reverb only (at the same level), or null: more of a sound's echo than its direct sound
     const float* beside_reverb;
+    // out: how much of the bin's own reverb send is played this block, 1 (set before the call) for all of it
+    float reverb_scale;
 };
 
 struct GameInfo {
