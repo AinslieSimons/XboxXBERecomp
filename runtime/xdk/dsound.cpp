@@ -265,7 +265,7 @@ struct Voice {
     // waveform at a block's first sample, which crackles when many loud effects come and go (live, 1024 frame blocks).
     // The APU ramps such changes; here a voice glides from the levels it was mixed at last (g_was, mixed_in), a new one
     // fades in over kFadeIn frames and a stopped buffer plays on, fading, for tail frames.
-    float g_was[6][2] = {}, reverb_was = 0;
+    float g_was[6][6] = {}, reverb_was = 0;  // by voice channel and output channel
     uint64_t mixed_in = 0;  // the block it was last mixed in (0: none)
     uint32_t tail = 0;
     // ADPCM block cache
@@ -548,6 +548,11 @@ constexpr float kMixBinGain = 1.0f / float(1u << XDK_DSound_MixBinHeadroom);
 // channels to front left, front right, centre, LFE, back left and back right in turn (EoN's driving missions mix
 // their music and speech into one 6 channel buffer, the speech in the centre).
 constexpr uint32_t kMixChannels = 6;
+// The output: 2 channels (left, right: the speaker bins folded down, as below) or 6, the console's 5.1 in its mix bin
+// order (front left, front right, centre, LFE, back left, back right: DSMIXBIN 0-5), each bin on its own channel.
+// The platform output says which on every pull (audio::StartOutput); gains are kept for all 6, the stereo mix using 2.
+constexpr uint32_t kOut = 6;
+uint32_t g_out_ch = 2;  // this block's (RenderPiece)
 Voice* Find(uint32_t obj);
 
 // a voice's sends to the bins FX-in voices play, by mix bin slot: the gain into that bin's sum (its level, the voice's
@@ -586,24 +591,22 @@ uint32_t FxSends(const Voice& v, float gain[8], uint8_t chan[8]) {
 }
 
 // reverb (when asked): the voice's send to the reverb (mix bin 10), its channels summed
-void Levels(Voice& v, float g[kMixChannels][2], float* reverb = nullptr) {
+void Levels(Voice& v, float g[kMixChannels][kOut], float* reverb = nullptr) {
     if (reverb) *reverb = 0;
     // into a submix buffer: the voice's own level, then the buffer's (its volume, mix bins and 3D place) for every channel,
     // a mix of all the voice's channels in the buffer's one
     if (v.out && v.out != v.obj) {
         Voice* to = Find(v.out);
         if (to && to->out != v.obj) {
-            float into[kMixChannels][2];
+            float into[kMixChannels][kOut];
             const uint32_t self = v.out;
             v.out = 0;  // a chain of submixes is followed one step
             Levels(*to, into, reverb);  // the buffer's send to the reverb, the voice's share of it below
             v.out = self;
             const uint32_t channels = std::min<uint32_t>(std::max<uint32_t>(v.channels, 1), kMixChannels);
             const float own = v.volume * v.headroom / float(channels);
-            for (uint32_t c = 0; c < kMixChannels; c++) {
-                g[c][0] = c < channels ? own * into[0][0] : 0;
-                g[c][1] = c < channels ? own * into[0][1] : 0;
-            }
+            for (uint32_t c = 0; c < kMixChannels; c++)
+                for (uint32_t o = 0; o < kOut; o++) g[c][o] = c < channels ? own * into[0][o] : 0;
             if (reverb) *reverb *= v.volume * v.headroom;
             return;
         }
@@ -624,7 +627,7 @@ void Levels(Voice& v, float g[kMixChannels][2], float* reverb = nullptr) {
     if (mute_bin >= 0 && v.nbins)
         for (uint32_t s = 0; s < n; s++)
             if (bin[s] == mute_bin && v.bin_mb[bin[s]] > -10000) {
-                std::memset(g, 0, sizeof(float) * kMixChannels * 2);
+                std::memset(g, 0, sizeof(float) * kMixChannels * kOut);
                 return;  // the reverb send stays 0
             }
     bool speakers = false;
@@ -633,8 +636,38 @@ void Levels(Voice& v, float g[kMixChannels][2], float* reverb = nullptr) {
     const float send_level = !speakers && app::kGame.send_level ? std::clamp(app::kGame.send_level(), 0.0f, 1.0f) : 1.0f;
     float (*const level_of)() = v.stream && v.tag == 1 ? app::kGame.pcm_stream_level : app::kGame.other_voice_level;
     const float stream_level = (level_of ? level_of() : 1.0f) * SenderLevel(v);
-    for (uint32_t c = 0; c < kMixChannels; c++) {
-        g[c][0] = g[c][1] = 0;
+    const bool surround = g_out_ch == 6;
+    if (surround) {
+        // 5.1: every speaker bin on its own channel, the LFE too, nothing folded; the crosstalk bins (6-9) on the front
+        // and back pairs. With no audible speaker bin (the LFE counts here) the effect sends stand in on the front pair,
+        // as in stereo
+        bool heard = false;
+        for (uint32_t s = 0; s < n; s++) heard |= bin[s] < 10 && (!v.nbins || v.bin_mb[bin[s]] > -10000);
+        const bool sends_front = !heard && channels == 2;
+        const float sl = !heard && app::kGame.send_level ? std::clamp(app::kGame.send_level(), 0.0f, 1.0f) : 1.0f;
+        static constexpr uint8_t kSpeakerOf[10] = {0, 1, 2, 3, 4, 5, 0, 1, 4, 5};
+        for (uint32_t c = 0; c < kMixChannels; c++) {
+            for (uint32_t o = 0; o < kOut; o++) g[c][o] = 0;
+            if (c >= channels) continue;
+            uint32_t first = (c / 2) * per, last = first + per;
+            for (uint32_t s = first + (channels == 1 ? 0 : c % 2); s < last && s < n; s += step) {
+                uint32_t b = bin[s];
+                if (heard && b > 9) continue;  // effect sends
+                if (FxTaken(b)) continue;
+                if (b == kReverbBin && ReverbOn()) continue;
+                float x = Db(v.bin_mb[b]) * v.volume * v.headroom * kMixBinGain * sl * stream_level;
+                if (!heard) {
+                    if (sends_front) g[c][c] = std::max(g[c][c], x);
+                    else g[c][0] = std::max(g[c][0], x), g[c][1] = std::max(g[c][1], x);
+                    continue;
+                }
+                const uint32_t o = kSpeakerOf[b];
+                g[c][o] = std::max(g[c][o], x);
+            }
+        }
+    }
+    for (uint32_t c = 0; c < kMixChannels && !surround; c++) {
+        for (uint32_t o = 0; o < kOut; o++) g[c][o] = 0;
         if (c >= channels) continue;
         // its voice's slots, its own lane of them
         uint32_t first = (c / 2) * per, last = first + per;
@@ -682,9 +715,13 @@ void Levels(Voice& v, float g[kMixChannels][2], float* reverb = nullptr) {
     float side = rel ? d[0] : d[0] * right[0] + d[1] * right[1] + d[2] * right[2];
     float pan = dist > 1e-3f ? side / dist : 0.0f;
     if (app::kGame.sound_x_left) pan = -pan;
+    const float to_left = att * std::min(1.0f, 1.0f - pan), to_right = att * std::min(1.0f, 1.0f + pan);
     for (uint32_t c = 0; c < kMixChannels; c++) {
-        g[c][0] *= att * std::min(1.0f, 1.0f - pan);
-        g[c][1] *= att * std::min(1.0f, 1.0f + pan);
+        g[c][0] *= to_left;
+        g[c][1] *= to_right;
+        g[c][2] *= att, g[c][3] *= att;  // centre and LFE (0 in stereo)
+        g[c][4] *= to_left;
+        g[c][5] *= to_right;
     }
     if (reverb) *reverb *= att;
 }
@@ -748,14 +785,14 @@ bool DsoundLog() {
     return on;
 }
 
-void FxWatchCheck(const Voice& v, const float g[kMixChannels][2], float rv) {
+void FxWatchCheck(const Voice& v, const float g[kMixChannels][kOut], float rv) {
     FxWatch& w = g_fx_watch[v.fxin];
     constexpr float kSounds = 0.003f;  // about -50 dBFS: a bin carrying an engine
     const char* why = nullptr;
     if (w.senders && w.pre_rms > kSounds) {
         if (v.paused) why = "the FX-in voice is paused";
         else if (v.sync) why = "the FX-in voice is held for SynchPlayback";
-        else if (g[0][0] + g[0][1] < 0.01f) why = "the FX-in voice's levels are at nothing";
+        else if (g[0][0] + g[0][1] + g[0][2] + g[0][4] + g[0][5] < 0.01f) why = "the FX-in voice's levels are at nothing";
         else if (w.post_rms < w.pre_rms * 0.001f) why = "the effect's output is silent";
     } else if (w.senders && w.send_sum > 0.05f && w.pre_rms < 1e-5f) {
         why = "its senders send but feed silence";
@@ -799,8 +836,8 @@ void FxWatchCheck(const Voice& v, const float g[kMixChannels][2], float rv) {
     LOGR("%s", b);
 }
 
-void RenderPiece(float* out, uint32_t frames) {
-    std::memset(out, 0, frames * 2 * sizeof(float));
+void RenderPiece(float* out, uint32_t frames, uint32_t oc) {
+    std::memset(out, 0, size_t(frames) * oc * sizeof(float));
     const uint64_t asked = SteadyNs();
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     const uint64_t got = SteadyNs();
@@ -821,7 +858,7 @@ void RenderPiece(float* out, uint32_t frames) {
         for (auto& [obj, v] : g_voices) {
             if (v.paused || v.sync || (!v.stream && !v.playing)) continue;
             n++;
-            float g[kMixChannels][2];
+            float g[kMixChannels][kOut];
             Levels(v, g);
             // a channel's left/right gains; a stereo voice's second channel too (its first is mostly left only)
             float sum = 0;
@@ -863,7 +900,7 @@ void RenderPiece(float* out, uint32_t frames) {
         }();
         for (auto& [obj, v] : g_voices) {
             if (!all || !v.stream || v.packets.empty()) continue;
-            float g[kMixChannels][2];
+            float g[kMixChannels][kOut];
             Levels(v, g);
             std::string bins;
             for (uint32_t b = 0; b < v.nbins; b++) bins += " " + std::to_string(v.bin[b]) + ":" + std::to_string(v.bin_mb[v.bin[b]]);
@@ -884,6 +921,9 @@ void RenderPiece(float* out, uint32_t frames) {
     }();
     static uint64_t block = 0;
     block++;
+    // the output's channels changed (a device with 5.1 came or went): every voice starts afresh, fading in
+    if (oc != g_out_ch) block++;
+    g_out_ch = oc;
     const bool reverb = ReverbOn();
     if (reverb) g_reverb_in.assign(frames, 0.0f);
     constexpr uint32_t kFadeIn = 64, kFadeOut = 96;  // frames: 1.3 and 2 ms
@@ -920,10 +960,10 @@ void RenderPiece(float* out, uint32_t frames) {
         if (v.paused || v.sync || (!v.stream && !v.playing && !v.tail)) continue;
         if (solo_tag >= 0 && long(v.tag) != solo_tag) continue;
         if (solo_obj && obj != solo_obj) continue;
-        float g[kMixChannels][2], rv = 0;
+        float g[kMixChannels][kOut], rv = 0;
         Levels(v, g, reverb ? &rv : nullptr);
         // the levels at the block's start: the last block's end, or silence for a voice not mixed then
-        float g0[kMixChannels][2] = {};
+        float g0[kMixChannels][kOut] = {};
         const bool fresh = v.mixed_in + 1 != block;
         const float rv0 = fresh ? 0.0f : v.reverb_was;
         if (!fresh) std::memcpy(g0, v.g_was, sizeof g0);
@@ -957,7 +997,8 @@ void RenderPiece(float* out, uint32_t frames) {
             if (fx1[k] > 0) g_fx_watch[v.bin[k]].senders++, g_fx_watch[v.bin[k]].send_sum += fx1[k];
         if (capture && nfx) {
             float dry = 0;
-            for (uint32_t c = 0; c < kMixChannels; c++) dry = std::max({dry, g[c][0], g[c][1]});
+            for (uint32_t c = 0; c < kMixChannels; c++)
+                for (uint32_t o = 0; o < oc; o++) dry = std::max(dry, g[c][o]);
             for (uint32_t k = 0; k < slots; k++)
                 if (fx1[k] > 0) {
                     FxCapture& c = g_fx_cap[v.bin[k]];
@@ -1065,9 +1106,11 @@ void RenderPiece(float* out, uint32_t frames) {
             // how far along from g0 to g: across the block, or over the fade in; a stopped one fades to silence
             const float w = fresh ? std::min(1.0f, float(i + 1) / kFadeIn) : float(i + 1) / float(frames);
             const float fade = ending ? float(v.tail--) / kFadeOut : 1.0f;
-            float t = float(v.pos - f), l = 0, r = 0, mono = 0;
+            float t = float(v.pos - f), acc[kOut] = {}, mono = 0;
             for (uint32_t c = 0; c < nch; c++) {
-                if (g[c][0] == 0 && g[c][1] == 0 && g0[c][0] == 0 && g0[c][1] == 0 && !v.filtered && !v.eq && !sends && !fxs) continue;  // a filter keeps running, so it never resumes stale
+                bool quiet = !v.filtered && !v.eq && !sends && !fxs;  // a filter keeps running, so it never resumes stale
+                for (uint32_t o = 0; o < oc && quiet; o++) quiet = g[c][o] == 0 && g0[c][o] == 0;
+                if (quiet) continue;
                 float a = Sample(v, from, at, int(c)), a1 = Sample(v, next_from, next, int(c));
                 if (linear) {
                     a += (a1 - a) * t;
@@ -1096,8 +1139,7 @@ void RenderPiece(float* out, uint32_t frames) {
                     for (uint32_t k = 0; k < slots; k++)
                         if (fxc[k] == c && (fx0[k] > 0 || fx1[k] > 0))
                             send_to[k][i] += a * (fx0[k] + (fx1[k] - fx0[k]) * w) * fade;
-                l += a * (g0[c][0] + (g[c][0] - g0[c][0]) * w) * fade;
-                r += a * (g0[c][1] + (g[c][1] - g0[c][1]) * w) * fade;
+                for (uint32_t o = 0; o < oc; o++) acc[o] += a * (g0[c][o] + (g[c][o] - g0[c][o]) * w) * fade;
                 mono += a;
             }
             if (v.filtered) {  // about 2 ms to a new tuning, 5 ms to fade
@@ -1112,8 +1154,7 @@ void RenderPiece(float* out, uint32_t frames) {
                 v.eq_gain = v.eq_gain_to > v.eq_gain ? std::min(v.eq_gain_to, v.eq_gain + 1.0f / 240)
                                                      : std::max(v.eq_gain_to, v.eq_gain - 1.0f / 240);
             }
-            out[i * 2] += l;
-            out[i * 2 + 1] += r;
+            for (uint32_t o = 0; o < oc; o++) out[i * oc + o] += acc[o];
             if (sends) g_reverb_in[i] += mono * (rv0 + (rv - rv0) * w) * fade;
             v.pos += step0 + dstep * double(i + 1);
         }
@@ -1152,7 +1193,7 @@ void RenderPiece(float* out, uint32_t frames) {
             }
         for (auto& [obj, v] : g_voices) {
             if (v.fxin < 0 || !FxTaken(uint32_t(v.fxin))) continue;
-            float g[kMixChannels][2], rv = 0, g0[kMixChannels][2] = {};
+            float g[kMixChannels][kOut], rv = 0, g0[kMixChannels][kOut] = {};
             Levels(v, g, reverb ? &rv : nullptr);
             FxWatchCheck(v, g, rv);
             if (v.paused) continue;
@@ -1176,8 +1217,7 @@ void RenderPiece(float* out, uint32_t frames) {
             }
             for (uint32_t i = 0; i < frames; i++) {
                 const float w = fresh ? std::min(1.0f, float(i + 1) / kFadeIn) : float(i + 1) / float(frames);
-                out[i * 2] += x[i] * (g0[0][0] + (g[0][0] - g0[0][0]) * w);
-                out[i * 2 + 1] += x[i] * (g0[0][1] + (g[0][1] - g0[0][1]) * w);
+                for (uint32_t o = 0; o < oc; o++) out[i * oc + o] += x[i] * (g0[0][o] + (g[0][o] - g0[0][o]) * w);
                 if (reverb && (rv > 0 || rv0 > 0)) g_reverb_in[i] += x[i] * (rv0 + (rv - rv0) * w);
             }
         }
@@ -1192,44 +1232,57 @@ void RenderPiece(float* out, uint32_t frames) {
         static uint64_t seen = 0;
         std::vector<float> dry;
         if (log_voices) {
-            dry.assign(out, out + frames * 2);
+            dry.assign(out, out + size_t(frames) * oc);
             for (uint32_t i = 0; i < frames; i++) in2 += double(g_reverb_in[i]) * g_reverb_in[i];
         }
         if (app::kGame.reverb_street) {
             static audio::Street street;
             if (app::kGame.reverb_street(street)) g_reverb.SetStreet(street);
         }
-        g_reverb.Process(g_reverb_in.data(), out, frames);
+        if (oc == 2) {
+            g_reverb.Process(g_reverb_in.data(), out, frames);
+        } else {
+            // 5.1: the reverb's left and right on the front pair, and on the back pair 3 dB down (the room around the
+            // listener, as the console's I3DL2 reverb plays into all four corners)
+            static std::vector<float> wet;
+            wet.assign(size_t(frames) * 2, 0.0f);
+            g_reverb.Process(g_reverb_in.data(), wet.data(), frames);
+            for (uint32_t i = 0; i < frames; i++) {
+                out[i * oc] += wet[i * 2], out[i * oc + 1] += wet[i * 2 + 1];
+                out[i * oc + 4] += wet[i * 2] * 0.707f, out[i * oc + 5] += wet[i * 2 + 1] * 0.707f;
+            }
+        }
         if (log_voices) {
-            for (uint32_t i = 0; i < frames * 2; i++) {
+            for (uint32_t i = 0; i < frames * oc; i++) {
                 dry2 += double(dry[i]) * dry[i];
                 wet2 += double(out[i] - dry[i]) * (out[i] - dry[i]);
             }
             if ((seen += frames) >= uint64_t(audio::kRate) * 5) {
                 auto db = [](double e, double n) { return e > 0 ? 10 * std::log10(e / n) : -999.0; };
-                LOGR("dsound: reverb in %.1f dBFS, adds %.1f dBFS to a dry mix of %.1f dBFS", db(in2, double(seen)), db(wet2, 2.0 * seen),
-                     db(dry2, 2.0 * seen));
+                LOGR("dsound: reverb in %.1f dBFS, adds %.1f dBFS to a dry mix of %.1f dBFS", db(in2, double(seen)), db(wet2, double(oc) * seen),
+                     db(dry2, double(oc) * seen));
                 in2 = dry2 = wet2 = 0;
                 seen = 0;
             }
         }
     }
-    for (uint32_t i = 0; i < frames * 2; i++) out[i] = std::clamp(out[i], -1.0f, 1.0f);
+    for (uint32_t i = 0; i < frames * oc; i++) out[i] = std::clamp(out[i], -1.0f, 1.0f);
 }
 
 // The output's block in pieces of XBE_DSOUND_PIECE frames (default 256; 0 the whole block at once), g_lock taken for
 // each piece alone: the title's calls wait at most a piece's mix rather than the block's (T9: in a full race a 1024
 // frame block held it 2.2 ms on average, and the title's calls waited about 1 ms a block in all, up to 2.5 ms at once).
 // Levels and pitch are read once a piece, so they glide in smaller steps too.
-void Render(float* out, uint32_t frames) {
+void Render(float* out, uint32_t frames, uint32_t channels) {
+    const uint32_t oc = channels == 6 ? 6u : 2u;
     static const uint32_t piece = [] {
         const char* e = std::getenv("XBE_DSOUND_PIECE");
         return e && *e ? uint32_t(std::strtoul(e, nullptr, 0)) : 256u;
     }();
-    if (!piece) return RenderPiece(out, frames);
+    if (!piece) return RenderPiece(out, frames, oc);
     for (uint32_t done = 0; done < frames;) {
         const uint32_t n = std::min(piece, frames - done);
-        RenderPiece(out + size_t(done) * 2, n);
+        RenderPiece(out + size_t(done) * oc, n, oc);
         done += n;
         // a call that came while the piece mixed goes first (a woken thread is slower to take the lock than this one,
         // which would take it straight back for the next piece): up to 0.1 ms

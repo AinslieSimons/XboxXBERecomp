@@ -46,6 +46,7 @@ struct Settings {
     bool mouse_invert_y = false;
     uint32_t monitor = 0;            // 0 the primary display, n the nth display Windows lists
     bool pause_unfocused = false;    // the game stands still, silent, while its window is not in front
+    uint32_t speakers = 0;           // 0 Auto: 5.1 when the output has it (macOS: mac/audio_out.mm), 1 stereo
     bool show_fps = false;           // frames a second in a corner
     bool sharp_2d = true;            // GameInfo::sharpen_2d: the HUD's, menus' and text's pictures enlarged sharp
     uint32_t msaa = 0;               // 0 none, 1 2 3 MSAA 2x 4x 8x on the scene

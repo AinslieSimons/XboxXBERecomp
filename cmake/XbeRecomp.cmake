@@ -150,7 +150,7 @@ function(add_xbe_image_mac target xbe config partitions game_dir)
     target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
     target_link_libraries(${target} PRIVATE tomlplusplus::tomlplusplus SDL3::SDL3-static
         "-framework Metal" "-framework MetalFX" "-framework QuartzCore" "-framework Foundation" "-framework CoreGraphics"
-        "-framework ImageIO" "-framework CoreServices" "-framework Cocoa")
+        "-framework ImageIO" "-framework CoreServices" "-framework Cocoa" "-framework CoreAudio" "-framework AudioToolbox")
 endfunction()
 
 # One executable per recompiled image: its code from config/<config> (partitions as that config sets them),

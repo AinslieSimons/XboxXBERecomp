@@ -498,6 +498,15 @@ void General(Settings& s) {
     if (RowCheck("Pause when the window is not in front", &s.pause_unfocused,
                  "The game and its sound stop while another window is in front, and carry on when you return."))
         Save();
+#ifdef __APPLE__  // the Mac's output plays 5.1 (mac/audio_out.mm); elsewhere stereo
+    int speakers = int(s.speakers % 2);
+    const char* speaker_names[] = {"Auto", "Stereo"};
+    if (RowChoice("Speakers", &speakers, speaker_names, 2,
+                  "Auto plays 5.1 when the output has it: a receiver set up in Audio MIDI Setup > Configure Speakers; at once.")) {
+        s.speakers = uint32_t(speakers);
+        Save();
+    }
+#endif
 }
 
 void Language(Settings& s) {

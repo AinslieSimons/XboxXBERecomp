@@ -18,7 +18,7 @@
 
 namespace audio {
 
-void StartOutput(std::function<void(float*, uint32_t)> render) {
+void StartOutput(std::function<void(float*, uint32_t, uint32_t)> render) {
     std::thread([render] {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         IXAudio2* xa = nullptr;
@@ -43,7 +43,7 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
             std::vector<float> b(kRate / 100 * 2);
             auto next = std::chrono::steady_clock::now();
             for (;;) {
-                if (!app::Paused()) render(b.data(), kRate / 100);
+                if (!app::Paused()) render(b.data(), kRate / 100, 2);
                 next += std::chrono::milliseconds(10);
                 std::this_thread::sleep_until(next);
             }
@@ -60,7 +60,7 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
                 continue;
             }
             float* b = &bufs[(n % kSlots) * kFrames * 2];
-            render(b, kFrames);
+            render(b, kFrames, 2);
             XAUDIO2_BUFFER xb{};
             xb.AudioBytes = kFrames * 8;
             xb.pAudioData = reinterpret_cast<const BYTE*>(b);

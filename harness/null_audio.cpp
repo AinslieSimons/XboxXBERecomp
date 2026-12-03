@@ -37,7 +37,7 @@ void WavHeader(FILE* f, uint32_t bytes) {
 
 }  // namespace
 
-void StartOutput(std::function<void(float*, uint32_t)> render) {
+void StartOutput(std::function<void(float*, uint32_t, uint32_t)> render) {
     FILE* wav = nullptr;
     if (const char* name = std::getenv("WAV"); name && *name) {
         wav = std::fopen((app::ExeDir() / name).string().c_str(), "wb");
@@ -53,7 +53,7 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
         uint32_t bytes = 0;
         auto next = std::chrono::steady_clock::now();
         for (int n = 0;; n++) {
-            render(b.data(), block);
+            render(b.data(), block, 2);
             if (wav) {
                 for (size_t i = 0; i < b.size(); i++) pcm[i] = int16_t(std::lround(b[i] * 32767.0f));
                 std::fwrite(pcm.data(), 2, pcm.size(), wav);
