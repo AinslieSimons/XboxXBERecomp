@@ -224,6 +224,7 @@ struct Voice {
     uint32_t owned = 0;  // memory the library made for the buffer
     bool playing = false, looping = false, paused = false;
     bool sync = false;  // held until IDirectSound_SynchPlayback
+    uint32_t hold = 0;  // stream: output frames still to wait before it is first heard (kStartHold)
     bool active = false, ending = false;  // stream: took a packet since it went quiet, quiet again once they run out
     double pos = 0;  // frames
     uint32_t freq = 0;
@@ -790,6 +791,12 @@ void SetFilter(Voice& v, uint32_t desc) {
     v.filtered = true;
 }
 
+// A stream is heard from its first packet, at the volume and mix bins it has then; PGR2 sends a race's ambience its
+// first packets and only on its next frame the volume it starts at (-10000, faded in later), so the first piece of
+// it played at full level and stopped: a click as every race starts (a recorded run, 2026-12-05: 20 ms at -53 dB,
+// silence either side). A starting stream waits two frames' time before it is heard, for the title's settings.
+constexpr uint32_t kStartHold = 1536;  // output frames: 32 ms
+
 // a stream goes quiet: the synch hold ends, a started one loses its pause as well
 void Deactivate(Voice& v) {
     v.sync = false;
@@ -982,6 +989,10 @@ void RenderPiece(float* out, uint32_t frames, uint32_t oc) {
     for (auto& [obj, v] : g_voices) {
         if (v.fxin >= 0) continue;  // mixed from its bin below
         if (v.paused || v.sync || (!v.stream && !v.playing && !v.tail)) continue;
+        if (v.hold) {  // a stream just started: not heard yet (kStartHold), nor moved on
+            v.hold = v.hold > frames ? v.hold - frames : 0;
+            continue;
+        }
         if (solo_tag >= 0 && long(v.tag) != solo_tag) continue;
         if (solo_obj && obj != solo_obj) continue;
         float g[kMixChannels][kOut], rv = 0;
@@ -2097,6 +2108,7 @@ STREAM(Process, 3) {
     if (pk.completed_ptr) W32(pk.completed_ptr, 0);
     if (pk.status_ptr) W32(pk.status_ptr, kPacketPending);
     v.packets.push_back(pk);
+    if (!v.active) v.hold = kStartHold;
     v.active = true;
     v.ending = false;
     return 0;
