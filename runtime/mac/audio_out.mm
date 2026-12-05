@@ -384,6 +384,7 @@ struct Dolby {
     AudioStreamBasicDescription was{};
     UInt32 mix_was = 1;
     bool mix_settable = false, hogged = false;
+    AudioObjectID default_was = 0;  // the default output before: macOS moves it off a device taken by one process
     AudioDeviceIOProcID proc = nullptr;
     Ac3Encoder enc;
     std::vector<float> pcm = std::vector<float>(size_t(Ac3Encoder::kFrameSamples) * 6);
@@ -481,6 +482,12 @@ void GiveBack(Dolby* d) {
         const AudioObjectPropertyAddress ha = Addr(kAudioDevicePropertyHogMode);
         AudioObjectSetPropertyData(d->plan.dev, &ha, 0, nullptr, sizeof none, &none);
     }
+    AudioObjectID now = 0;
+    Get(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, now);
+    if (d->default_was && now != d->default_was) {
+        const AudioObjectPropertyAddress da = Addr(kAudioHardwarePropertyDefaultOutputDevice);
+        AudioObjectSetPropertyData(kAudioObjectSystemObject, &da, 0, nullptr, sizeof d->default_was, &d->default_was);
+    }
     delete d;
 }
 
@@ -493,6 +500,7 @@ bool OpenDolby(const Plan& p) {
         GiveBack(d);
         return false;
     };
+    Get(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, d->default_was);
     pid_t pid = getpid(), owner = -1;
     const AudioObjectPropertyAddress ha = Addr(kAudioDevicePropertyHogMode);
     OSStatus e = AudioObjectSetPropertyData(p.dev, &ha, 0, nullptr, sizeof pid, &pid);
@@ -568,7 +576,13 @@ void StartOutput(std::function<void(float*, uint32_t, uint32_t)> render) {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             std::lock_guard l(lock);
-            const Plan p = Decide();
+            // the device taken for Dolby Digital kept while it is there and the setting asks for it: taking it makes macOS
+            // move the default output to another device, which is not a reason to let it go
+            UInt32 alive = 0;
+            const bool held = g_dolby && Speakers() == 0 &&
+                              Get(g_plan.dev, kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal, alive) &&
+                              alive;
+            const Plan p = held ? g_plan : Decide();
             const bool same = p.out == g_plan.out && (p.out == Out::stereo || p == g_plan);  // SDL follows the default itself
             // an HDMI link renegotiated puts the stream back on LPCM: switched again
             const bool lost = same && g_dolby && !StreamOnAc3(g_plan);
