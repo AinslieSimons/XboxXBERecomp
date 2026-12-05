@@ -499,11 +499,15 @@ void General(Settings& s) {
                  "The game and its sound stop while another window is in front, and carry on when you return."))
         Save();
 #ifdef __APPLE__  // the Mac's output plays 5.1 (mac/audio_out.mm); elsewhere stereo
-    int speakers = int(s.speakers % 2);
-    const char* speaker_names[] = {"Auto", "Stereo"};
-    if (RowChoice("Speakers", &speakers, speaker_names, 2,
-                  "Auto plays 5.1 when the output has it: a receiver set up in Audio MIDI Setup > Configure Speakers; at once.")) {
-        s.speakers = uint32_t(speakers);
+    // shown Stereo, Dolby Digital, LPCM; stored 1, 0, 2 (the same table both ways)
+    static constexpr uint32_t kOrder[3] = {1, 0, 2};
+    int speakers = int(kOrder[s.speakers % 3]);
+    const char* speaker_names[] = {"Stereo", "Dolby Digital 5.1", "LPCM 5.1"};
+    if (RowChoice("Speakers", &speakers, speaker_names, 3,
+                  "Dolby Digital 5.1: through a TV's HDMI ARC or optical out to a sound system (the Mac takes the output for "
+                  "itself; its volume keys then do nothing). LPCM 5.1: a receiver on the Mac's HDMI, set up in Audio MIDI "
+                  "Setup > Configure Speakers. Either falls back to stereo when the output cannot take it.")) {
+        s.speakers = kOrder[speakers];
         Save();
     }
 #endif

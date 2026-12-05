@@ -223,7 +223,10 @@ void Load() {
     s.mouse_invert_y = t["mouse_invert_y"].value_or(s.mouse_invert_y);
     s.monitor = t["monitor"].value_or(s.monitor);
     s.pause_unfocused = t["pause_unfocused"].value_or(s.pause_unfocused);
-    s.speakers = t["speakers"].value_or(std::string("auto")) == "stereo" ? 1u : 0u;
+    {
+        const std::string sp = t["speakers"].value_or(std::string("dolby"));  // "auto" from before: Dolby Digital
+        s.speakers = sp == "stereo" ? 1u : sp == "lpcm" ? 2u : 0u;
+    }
     s.show_fps = t["show_fps"].value_or(s.show_fps);
     s.sharp_2d = t["sharp_2d"].value_or(s.sharp_2d);
     s.language = t["language"].value_or(s.language);
@@ -322,7 +325,7 @@ toml::table Table() {
                   {"keyboard", s.keyboard},
                   {"monitor", int64_t(s.monitor)},
                   {"pause_unfocused", s.pause_unfocused},
-                  {"speakers", s.speakers == 1 ? "stereo" : "auto"},
+                  {"speakers", s.speakers == 1 ? "stereo" : s.speakers == 2 ? "lpcm" : "dolby"},
                   {"show_fps", s.show_fps},
                   {"sharp_2d", s.sharp_2d},
                   {"language", int64_t(s.language)},

@@ -1,15 +1,23 @@
-// The sound output on macOS.
+// The sound output on macOS, by the speakers setting (app.h):
 //
-// Stereo: an SDL stream on the default output, as it always was. 5.1: when the default output has 6 channels or more
-// and its preferred channel layout (Audio MIDI Setup > Configure Speakers) names a centre, an LFE and a surround pair,
-// and the speakers setting is Auto, a Core Audio output unit on that device takes the mixer's 6 channels (the Xbox's
-// mix bin order: front left, front right, centre, LFE, back left, back right), each on the device channel its layout
-// gives it (an HDMI receiver: 1 L, 2 R, 3 LFE, 4 C, 5 Ls, 6 Rs), the rest silent. Checked twice a second: a device
-// plugged in or out, a new default output or the setting changed opens the right one.
+// Stereo: an SDL stream on the default output, as it always was; also every fallback below.
+// Dolby Digital 5.1 (the default): when the default output offers an AC-3 bitstream format at 48 kHz (HDMI, optical; a
+//   TV passes it on over ARC or optical to a sound system, which no 6 channel LPCM can take), the device is taken for
+//   this process (hog mode, no mixing), its stream switched to that format, and the mixer's 6 channels encoded to
+//   AC-3 5.1 at 640 kbit/s (audio/ac3.h) and sent as IEC 61937 bursts. One AC-3 frame (1536 samples, 32 ms) is made
+//   whenever the device has asked for all of the last, so it adds at most 32 ms. Hog mode or the format refused:
+//   stereo, the device given back as it was. Given back on the way out too (atexit) and when the setting changes.
+// LPCM 5.1: when the default output has 6 channels or more and its preferred channel layout (Audio MIDI Setup >
+//   Configure Speakers) names a centre, an LFE and a surround pair, a Core Audio output unit on that device takes the
+//   mixer's 6 channels (the Xbox's mix bin order: front left, front right, centre, LFE, back left, back right), each on
+//   the device channel its layout gives it (an HDMI receiver: 1 L, 2 R, 3 LFE, 4 C, 5 Ls, 6 Rs), the rest silent. A
+//   device reporting 6 channels is not enough on its own: a TV takes 8 channel LPCM and plays only two.
+// Checked twice a second: a device plugged in or out, a new default output, the setting changed, or a Dolby Digital
+// stream found back on LPCM (an HDMI link renegotiated) opens the right one; a refused 5.1 is tried again after 10 s.
 //
 // Testing: XBE_AUDIO_WAV=file records what the mixer hands the output (16 bit, 2 or 6 channels; channels in the mix
-// bin order), XBE_MUTE=1 then silences the speakers, XBE_SPEAKERS=5.1 mixes 5.1 on any device (recorded as 6
-// channels, played folded to stereo), XBE_SPEAKERS=stereo forces stereo.
+// bin order), XBE_MUTE=1 then silences the speakers (Dolby Digital: silence encoded), XBE_SPEAKERS=5.1 mixes 5.1 on
+// any device (recorded as 6 channels, played folded to stereo), XBE_SPEAKERS=stereo|dolby|lpcm in place of the setting.
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
 #include <SDL3/SDL.h>
@@ -28,7 +36,10 @@
 #include <thread>
 #include <vector>
 
+#include <unistd.h>
+
 #include "app/app.h"
+#include "audio/ac3.h"
 #include "audio/audio.h"
 #include "core/log.h"
 
@@ -37,17 +48,22 @@ namespace {
 
 std::function<void(float*, uint32_t, uint32_t)>* g_pull = nullptr;
 
-// XBE_SPEAKERS: "5.1" a 6 channel mix on any device, "stereo" never 6; else the setting
+// XBE_SPEAKERS: "5.1" a 6 channel mix on any device (kFolded), "stereo", "dolby" or "lpcm" in place of the setting
+constexpr int kFolded = 6, kNotForced = -1;
 int ForcedSpeakers() {
     static const int f = [] {
         const char* e = std::getenv("XBE_SPEAKERS");
-        if (!e) return 0;
-        if (!std::strcmp(e, "5.1") || !std::strcmp(e, "6")) return 6;
-        if (!std::strcmp(e, "stereo") || !std::strcmp(e, "2")) return 2;
-        return 0;
+        if (!e) return kNotForced;
+        if (!std::strcmp(e, "5.1") || !std::strcmp(e, "6")) return kFolded;
+        if (!std::strcmp(e, "stereo") || !std::strcmp(e, "2")) return 1;
+        if (!std::strcmp(e, "dolby") || !std::strcmp(e, "ac3")) return 0;
+        if (!std::strcmp(e, "lpcm")) return 2;
+        return kNotForced;
     }();
     return f;
 }
+// the speakers setting (app.h: 0 Dolby Digital, 1 stereo, 2 LPCM) or kFolded
+int Speakers() { return ForcedSpeakers() != kNotForced ? ForcedSpeakers() : int(app::Get().speakers % 3); }
 
 bool Muted() {
     static const bool mute = std::getenv("XBE_MUTE") && *std::getenv("XBE_MUTE") == '1';
@@ -105,7 +121,7 @@ void SdlPull(void*, SDL_AudioStream* stream, int additional, int) {
     if (additional <= 0 || app::Paused()) return;
     int frames = additional / 8;
     buf.resize(size_t(frames) * 2);
-    if (ForcedSpeakers() == 6) {
+    if (ForcedSpeakers() == kFolded) {
         // testing 5.1 on a stereo device: mixed and recorded as 6, played folded down
         six.resize(size_t(frames) * 6);
         (*g_pull)(six.data(), uint32_t(frames), 6);
@@ -192,14 +208,19 @@ std::vector<AudioChannelLabel> Labels(AudioObjectID dev) {
     return labels;
 }
 
+enum class Out { stereo, lpcm, dolby };
 struct Plan {
-    bool surround = false;
+    Out out = Out::stereo;
     AudioObjectID dev = 0;
     UInt32 channels = 0;
-    int map[6] = {-1, -1, -1, -1, -1, -1};  // device channel of each mix bin 0-5
-    std::string why;                         // stereo: the reason, for the log
+    int map[6] = {-1, -1, -1, -1, -1, -1};  // LPCM: device channel of each mix bin 0-5
+    AudioStreamID stream = 0;               // Dolby Digital: the output stream, its index and its bitstream format
+    UInt32 stream_index = 0;
+    AudioStreamBasicDescription format{};
+    std::string why;  // stereo: the reason, for the log
     bool operator==(const Plan& o) const {
-        return surround == o.surround && dev == o.dev && channels == o.channels && std::equal(map, map + 6, o.map);
+        return out == o.out && dev == o.dev && channels == o.channels && std::equal(map, map + 6, o.map) &&
+               stream == o.stream && format.mFormatID == o.format.mFormatID;
     }
 };
 
@@ -214,14 +235,46 @@ std::string DeviceName(AudioObjectID dev) {
     return b;
 }
 
+bool IsBitstream(UInt32 id) { return id == kAudioFormat60958AC3 || id == kAudioFormatAC3 || id == 'IAC3'; }
+
+// the device's first output stream offering AC-3 as 16 bit stereo words at 48 kHz
+bool FindBitstream(AudioObjectID dev, Plan& p) {
+    std::vector<uint8_t> sb = GetBytes(dev, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput);
+    const auto* streams = reinterpret_cast<const AudioStreamID*>(sb.data());
+    for (size_t s = 0; s < sb.size() / sizeof(AudioStreamID); s++) {
+        std::vector<uint8_t> fb = GetBytes(streams[s], kAudioStreamPropertyAvailablePhysicalFormats, kAudioObjectPropertyScopeGlobal);
+        const auto* f = reinterpret_cast<const AudioStreamRangedDescription*>(fb.data());
+        for (size_t k = 0; k < fb.size() / sizeof(AudioStreamRangedDescription); k++) {
+            const AudioStreamBasicDescription& d = f[k].mFormat;
+            if (IsBitstream(d.mFormatID) && d.mChannelsPerFrame == 2 && d.mBitsPerChannel == 16 &&
+                (d.mSampleRate == 48000 || (d.mSampleRate == 0 && f[k].mSampleRateRange.mMinimum <= 48000 &&
+                                            f[k].mSampleRateRange.mMaximum >= 48000))) {
+                p.format = d;
+                p.format.mSampleRate = 48000;
+                p.stream = streams[s];
+                p.stream_index = UInt32(s);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 Plan Decide() {
     Plan p;
-    const int forced = ForcedSpeakers();
-    if (forced == 2 || (!forced && app::Get().speakers == 1)) return p.why = "speakers set to stereo", p;
-    if (forced == 6) return p.why = "XBE_SPEAKERS=5.1 on the stereo output, for testing", p;
+    const int speakers = Speakers();
+    if (speakers == 1) return p.why = "speakers set to stereo", p;
+    if (speakers == kFolded) return p.why = "XBE_SPEAKERS=5.1 on the stereo output, for testing", p;
     AudioObjectID dev = 0;
     Get(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, dev);
     if (!dev) return p.why = "no default output", p;
+    if (speakers == 0) {
+        if (!FindBitstream(dev, p))
+            return Plan{.why = "\"" + DeviceName(dev) + "\" takes no Dolby Digital (no AC-3 bitstream format at 48 kHz)"};
+        p.out = Out::dolby;
+        p.dev = dev;
+        return p;
+    }
     const UInt32 n = OutputChannels(dev);
     if (n < 6) return p.why = "the output has " + std::to_string(n) + " channels", p;
     const std::vector<AudioChannelLabel> labels = Labels(dev);
@@ -242,7 +295,7 @@ Plan Decide() {
             return Plan{.why = "the output's " + std::to_string(n) +
                                " channels have no centre, LFE and surround pair in its speaker setup (Audio MIDI Setup > "
                                "Configure Speakers)"};
-    p.surround = true;
+    p.out = Out::lpcm;
     p.dev = dev;
     p.channels = n;
     return p;
@@ -324,13 +377,175 @@ void CloseHal() {
     g_hal = nullptr;
 }
 
+// ---- Dolby Digital: the device for this process, its stream on AC-3, IEC 61937 bursts
+
+struct Dolby {
+    Plan plan;
+    AudioStreamBasicDescription was{};
+    UInt32 mix_was = 1;
+    bool mix_settable = false, hogged = false;
+    AudioDeviceIOProcID proc = nullptr;
+    Ac3Encoder enc;
+    std::vector<float> pcm = std::vector<float>(size_t(Ac3Encoder::kFrameSamples) * 6);
+    std::vector<uint8_t> frame = std::vector<uint8_t>(Ac3Encoder::kFrameBytes);
+    std::vector<int16_t> words = std::vector<int16_t>(size_t(Ac3Encoder::kFrameSamples) * 2);
+    std::vector<uint8_t> queue;  // bytes made and not yet sent, from head
+    size_t head = 0;
+    std::atomic<bool> on{false};  // the stream is on AC-3: bursts played as LPCM would be loud noise, so silence if not
+    bool listening = false;
+};
+Dolby* g_dolby = nullptr;
+
+// one more AC-3 frame of the mixer's sound (silence while paused: the receiver keeps its lock), as the stream's bytes
+void MakeFrame(Dolby& d) {
+    const uint32_t n = Ac3Encoder::kFrameSamples;
+    if (app::Paused()) {
+        std::fill(d.pcm.begin(), d.pcm.end(), 0.0f);
+    } else {
+        (*g_pull)(d.pcm.data(), n, 6);
+        Record(d.pcm.data(), n, 6);
+        if (Muted()) std::fill(d.pcm.begin(), d.pcm.end(), 0.0f);
+        for (float& x : d.pcm) x = std::clamp(x, -1.0f, 1.0f);
+    }
+    d.enc.Encode(d.pcm.data(), d.frame.data());
+    Iec61937Ac3(d.frame.data(), uint32_t(d.frame.size()), d.words.data());
+    const bool big = (d.plan.format.mFormatFlags & kAudioFormatFlagIsBigEndian) != 0;
+    if (d.head) {
+        d.queue.erase(d.queue.begin(), d.queue.begin() + long(d.head));
+        d.head = 0;
+    }
+    for (int16_t w : d.words) {
+        const uint16_t v = uint16_t(w);
+        d.queue.push_back(uint8_t(big ? v >> 8 : v));
+        d.queue.push_back(uint8_t(big ? v : v >> 8));
+    }
+}
+
+OSStatus DolbyPull(AudioObjectID, const AudioTimeStamp*, const AudioBufferList*, const AudioTimeStamp*, AudioBufferList* out,
+                   const AudioTimeStamp*, void* ref) {
+    auto* d = static_cast<Dolby*>(ref);
+    for (UInt32 i = 0; i < out->mNumberBuffers; i++) {
+        AudioBuffer& buf = out->mBuffers[i];
+        if (i != d->plan.stream_index) {
+            std::memset(buf.mData, 0, buf.mDataByteSize);
+            continue;
+        }
+        const size_t n = buf.mDataByteSize;
+        if (!d->on.load()) {
+            std::memset(buf.mData, 0, n);
+            continue;
+        }
+        while (d->queue.size() - d->head < n) MakeFrame(*d);
+        std::memcpy(buf.mData, d->queue.data() + d->head, n);
+        d->head += n;
+    }
+    return noErr;
+}
+
+AudioObjectPropertyAddress Addr(AudioObjectPropertySelector sel) {
+    return {sel, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+}
+
+bool StreamOnAc3(const Plan& p) {
+    AudioStreamBasicDescription now{};
+    return Get(p.stream, kAudioStreamPropertyPhysicalFormat, kAudioObjectPropertyScopeGlobal, now) &&
+           now.mFormatID == p.format.mFormatID;
+}
+
+OSStatus FormatChanged(AudioObjectID, UInt32, const AudioObjectPropertyAddress*, void* ref) {
+    auto* d = static_cast<Dolby*>(ref);
+    d->on = StreamOnAc3(d->plan);
+    return noErr;
+}
+
+// the device as it was: its stream's format, mixing, and no longer this process's
+void GiveBack(Dolby* d) {
+    if (d->listening) {
+        const AudioObjectPropertyAddress fa = Addr(kAudioStreamPropertyPhysicalFormat);
+        AudioObjectRemovePropertyListener(d->plan.stream, &fa, FormatChanged, d);
+    }
+    if (d->proc) {
+        AudioDeviceStop(d->plan.dev, d->proc);
+        AudioDeviceDestroyIOProcID(d->plan.dev, d->proc);
+    }
+    if (d->was.mFormatID) {
+        const AudioObjectPropertyAddress fa = Addr(kAudioStreamPropertyPhysicalFormat);
+        AudioObjectSetPropertyData(d->plan.stream, &fa, 0, nullptr, sizeof d->was, &d->was);
+    }
+    if (d->mix_settable) {
+        const AudioObjectPropertyAddress ma = Addr(kAudioDevicePropertySupportsMixing);
+        AudioObjectSetPropertyData(d->plan.dev, &ma, 0, nullptr, sizeof d->mix_was, &d->mix_was);
+    }
+    if (d->hogged) {
+        pid_t none = -1;
+        const AudioObjectPropertyAddress ha = Addr(kAudioDevicePropertyHogMode);
+        AudioObjectSetPropertyData(d->plan.dev, &ha, 0, nullptr, sizeof none, &none);
+    }
+    delete d;
+}
+
+bool OpenDolby(const Plan& p) {
+    auto* d = new Dolby;
+    d->plan = p;
+    const std::string name = DeviceName(p.dev);
+    auto fail = [&](const char* what, OSStatus e) {
+        LOGE("audio: Dolby Digital on \"%s\": %s (%d), stereo instead", name.c_str(), what, int(e));
+        GiveBack(d);
+        return false;
+    };
+    pid_t pid = getpid(), owner = -1;
+    const AudioObjectPropertyAddress ha = Addr(kAudioDevicePropertyHogMode);
+    OSStatus e = AudioObjectSetPropertyData(p.dev, &ha, 0, nullptr, sizeof pid, &pid);
+    Get(p.dev, kAudioDevicePropertyHogMode, kAudioObjectPropertyScopeGlobal, owner);
+    if (e != noErr || owner != pid) return fail("the device could not be taken (hog mode)", e);
+    d->hogged = true;
+    const AudioObjectPropertyAddress ma = Addr(kAudioDevicePropertySupportsMixing);
+    Boolean settable = false;
+    if (Get(p.dev, kAudioDevicePropertySupportsMixing, kAudioObjectPropertyScopeGlobal, d->mix_was) &&
+        AudioObjectIsPropertySettable(p.dev, &ma, &settable) == noErr && settable) {
+        d->mix_settable = true;
+        UInt32 off = 0;
+        AudioObjectSetPropertyData(p.dev, &ma, 0, nullptr, sizeof off, &off);
+    }
+    Get(p.stream, kAudioStreamPropertyPhysicalFormat, kAudioObjectPropertyScopeGlobal, d->was);
+    const AudioObjectPropertyAddress fa = Addr(kAudioStreamPropertyPhysicalFormat);
+    e = AudioObjectSetPropertyData(p.stream, &fa, 0, nullptr, sizeof p.format, &p.format);
+    if (e != noErr) return fail("the AC-3 format was refused", e);
+    bool on = false;
+    for (int i = 0; i < 40 && !(on = StreamOnAc3(p)); i++) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (!on) return fail("the stream did not change to AC-3", 0);
+    d->on = true;
+    d->listening = AudioObjectAddPropertyListener(p.stream, &fa, FormatChanged, d) == noErr;
+    if ((e = AudioDeviceCreateIOProcID(p.dev, DolbyPull, d, &d->proc)) != noErr) return fail("no IO proc", e);
+    if ((e = AudioDeviceStart(p.dev, d->proc)) != noErr) return fail("cannot start", e);
+    g_dolby = d;
+    const UInt32 id = p.format.mFormatID;
+    LOGR("audio: Dolby Digital 5.1 on \"%s\": AC-3 640 kbit/s in IEC 61937 bursts, format '%c%c%c%c' %s endian, the device "
+         "taken for the game",
+         name.c_str(), char(id >> 24), char(id >> 16), char(id >> 8), char(id),
+         (p.format.mFormatFlags & kAudioFormatFlagIsBigEndian) ? "big" : "little");
+    return true;
+}
+
+void CloseDolby() {
+    if (!g_dolby) return;
+    Dolby* d = g_dolby;
+    g_dolby = nullptr;
+    GiveBack(d);
+}
+
 Plan g_plan;
+// a 5.1 output that failed to open: not tried again for 10 s
+Plan g_refused;
+std::chrono::steady_clock::time_point g_refused_at;
 
 void Open(const Plan& p) {
     g_plan = p;
-    if (p.surround && OpenHal(p)) return;
-    if (!p.surround) LOGR("audio: stereo: %s", p.why.c_str());
-    g_plan.surround = false;
+    if (p.out == Out::dolby && OpenDolby(p)) return;
+    if (p.out == Out::lpcm && OpenHal(p)) return;
+    if (p.out == Out::stereo) LOGR("audio: stereo: %s", p.why.c_str());
+    else g_refused = p, g_refused_at = std::chrono::steady_clock::now();
+    g_plan.out = Out::stereo;
     OpenSdl();
 }
 
@@ -338,13 +553,31 @@ void Open(const Plan& p) {
 
 void StartOutput(std::function<void(float*, uint32_t, uint32_t)> render) {
     g_pull = new std::function<void(float*, uint32_t, uint32_t)>(std::move(render));
-    Open(Decide());
+    static std::mutex& lock = *new std::mutex;  // the watcher's changes against the way out (never destroyed)
+    {
+        std::lock_guard l(lock);
+        Open(Decide());
+    }
+    // the device given back on the way out: left on AC-3, nothing else could play on it
+    std::atexit([] {
+        std::lock_guard l(lock);
+        CloseDolby();
+    });
     // a device plugged in or out, a new default output, the setting changed: the right output opened
     std::thread([] {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            std::lock_guard l(lock);
             const Plan p = Decide();
-            if (p.surround == g_plan.surround && (!p.surround || p == g_plan)) continue;  // SDL follows the default itself
+            const bool same = p.out == g_plan.out && (p.out == Out::stereo || p == g_plan);  // SDL follows the default itself
+            // an HDMI link renegotiated puts the stream back on LPCM: switched again
+            const bool lost = same && g_dolby && !StreamOnAc3(g_plan);
+            if (same && !lost) continue;
+            if (!lost && p.out != Out::stereo && p == g_refused &&
+                std::chrono::steady_clock::now() - g_refused_at < std::chrono::seconds(10))
+                continue;
+            if (lost) LOGR("audio: the Dolby Digital stream went back to LPCM: switching it again");
+            CloseDolby();
             CloseHal();
             CloseSdl();
             Open(p);
